@@ -10,8 +10,13 @@ from ..evaluator import evaluate_predictions, save_metrics
 from .seq_common import (
     SemanticSeqDataset,
     build_semantic_t5,
+    dataloader_kwargs,
+    effective_seq_batch_sizes,
+    make_amp_helpers,
+    make_cosine_warmup_scheduler,
     make_semantic_collate,
     predict_semantic_beams,
+    wrap_multi_gpu,
 )
 
 
@@ -27,6 +32,7 @@ def train_and_eval_tiger(
         torch.cuda.reset_peak_memory_stats()
 
     model, tokenizer, item_to_token_ids, catalog_trie = build_semantic_t5(cfg, item_to_codes, device)
+    dp_model = wrap_multi_gpu(model, device)
 
     train_samples = build_seq_samples(
         dataset,
@@ -37,33 +43,42 @@ def train_and_eval_tiger(
     test_samples = build_seq_samples(dataset, split="test", max_seq_len=cfg.max_seq_len)
 
     collate_fn = make_semantic_collate(tokenizer)
+    train_bs, _ = effective_seq_batch_sizes(cfg, device)
     train_loader = DataLoader(
         SemanticSeqDataset(train_samples, item_to_codes, item_to_token_ids, tokenizer),
-        batch_size=cfg.seq_batch_size,
+        batch_size=train_bs,
         shuffle=True,
+        drop_last=len(train_samples) >= train_bs,
         collate_fn=collate_fn,
+        **dataloader_kwargs(device),
     )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.seq_lr, weight_decay=1e-2)
-    scaler = torch.cuda.amp.GradScaler(enabled=torch.cuda.is_available())
     epochs = cfg.effective_epochs(cfg.tiger_epochs)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.seq_lr, weight_decay=1e-2)
+    sched = make_cosine_warmup_scheduler(opt, total_steps=epochs * max(1, len(train_loader)))
+    scaler, autocast_fn = make_amp_helpers(device)
 
     t0 = time.perf_counter()
-    model.train()
+    dp_model.train()
     for epoch in range(epochs):
         total_loss = 0.0
         for batch in train_loader:
-            opt.zero_grad()
-            with torch.cuda.amp.autocast(enabled=torch.cuda.is_available()):
-                out = model(
-                    input_ids=batch["input_ids"].to(device),
-                    attention_mask=batch["attention_mask"].to(device),
-                    labels=batch["labels"].to(device),
+            opt.zero_grad(set_to_none=True)
+            with autocast_fn():
+                out = dp_model(
+                    input_ids=batch["input_ids"].to(device, non_blocking=True),
+                    attention_mask=batch["attention_mask"].to(device, non_blocking=True),
+                    labels=batch["labels"].to(device, non_blocking=True),
+                    use_cache=False,
+                    return_dict=False,
                 )
-                loss = out.loss
+                loss = out[0].mean()
             scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
+            sched.step()
             total_loss += float(loss.item())
         avg_loss = total_loss / max(1, len(train_loader))
         print(f"[TIGER] Epoch {epoch + 1}/{epochs} - loss: {avg_loss:.4f}")

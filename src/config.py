@@ -29,21 +29,22 @@ class BenchmarkConfig:
 
     # Shared sequential backbone (T5-small fits cleanly on 16GB T4 with FP16)
     seq_backbone: str = "t5-small"
-    seq_batch_size: int = 128
-    seq_eval_batch_size: int = 64
+    seq_batch_size: int = 256
+    seq_eval_batch_size: int = 128
     seq_num_beams: int = 20
-    seq_lr: float = 5e-4
+    seq_lr: float = 1e-3
+    p5_lr: float = 5e-4
     p5_epochs: int = 15
-    tiger_epochs: int = 35
-    msl_epochs: int = 35
-    cflower_epochs: int = 35
+    tiger_epochs: int = 25
+    msl_epochs: int = 25
+    cflower_epochs: int = 25
 
     # MSL hyperparameters (Masked Softmax Loss + Adaptive Temperature Strategy)
     msl_init_tau: float = 1.0
     msl_target_prob: float = 0.35
-    msl_tau_min: float = 0.25
-    msl_tau_max: float = 5.0
-    msl_ats_lr: float = 0.05
+    msl_tau_min: float = 0.7
+    msl_tau_max: float = 1.5
+    msl_ats_lr: float = 0.08
 
     # CFlower hyperparameters (Conservative Offline GFlowNet)
     cflower_alpha_cons: float = 0.5

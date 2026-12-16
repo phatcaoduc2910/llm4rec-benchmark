@@ -11,6 +11,14 @@ from ..config import BenchmarkConfig
 from ..data_loader import build_seq_samples
 from ..evaluator import evaluate_predictions, save_metrics
 from ..rqvae import PrefixTrie
+from .seq_common import (
+    dataloader_kwargs,
+    effective_seq_batch_sizes,
+    make_amp_helpers,
+    make_cosine_warmup_scheduler,
+    unwrap_model,
+    wrap_multi_gpu,
+)
 
 
 P5_TEMPLATES = [
@@ -23,50 +31,78 @@ P5_TEMPLATES = [
 
 
 class P5SeqDataset(Dataset):
+    """Pre-tokenizes P5 prompt sequences once so training runs at full GPU speed."""
+
     def __init__(
         self,
         samples: Sequence[Tuple[int, List[int], int]],
+        tokenizer,
         is_train: bool = True,
+        max_input_len: int = 128,
     ):
-        self.samples = list(samples)
-        self.is_train = is_train
+        self.user_ids: List[int] = []
+        self.input_ids: List[List[int]] = []
+        self.tgt_ids: List[List[int]] = []
+
+        src_texts: List[str] = []
+        tgt_texts: List[str] = []
+        for idx, (uid, hist, target) in enumerate(samples):
+            hist_str = ", ".join(f"item_{i}" for i in hist)
+            tmpl = P5_TEMPLATES[idx % len(P5_TEMPLATES)] if is_train else P5_TEMPLATES[0]
+            self.user_ids.append(uid)
+            src_texts.append(tmpl.format(u=uid, hist=hist_str))
+            tgt_texts.append(f"item_{target}")
+
+        chunk = 4096
+        for start in range(0, len(src_texts), chunk):
+            enc = tokenizer(
+                src_texts[start : start + chunk],
+                truncation=True,
+                max_length=max_input_len,
+            )
+            tgt = tokenizer(
+                tgt_texts[start : start + chunk],
+                truncation=True,
+                max_length=16,
+            )
+            self.input_ids.extend(enc["input_ids"])
+            self.tgt_ids.extend(tgt["input_ids"])
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return len(self.user_ids)
 
     def __getitem__(self, idx: int) -> dict:
-        uid, hist, target = self.samples[idx]
-        hist_str = ", ".join(f"item_{i}" for i in hist)
-        tmpl = random.choice(P5_TEMPLATES) if self.is_train else P5_TEMPLATES[0]
         return {
-            "user_id": uid,
-            "src_text": tmpl.format(u=uid, hist=hist_str),
-            "tgt_text": f"item_{target}",
+            "user_id": self.user_ids[idx],
+            "input_ids": self.input_ids[idx],
+            "tgt_ids": self.tgt_ids[idx],
         }
 
 
-def _make_p5_collate(tokenizer, max_input_len: int = 160):
+def _make_p5_collate(tokenizer):
+    pad_id = tokenizer.pad_token_id
+
     def collate(batch: List[dict]) -> dict:
-        enc = tokenizer(
-            [b["src_text"] for b in batch],
-            padding=True,
-            truncation=True,
-            max_length=max_input_len,
-            return_tensors="pt",
-        )
-        tgt = tokenizer(
-            [b["tgt_text"] for b in batch],
-            padding=True,
-            truncation=True,
-            max_length=16,
-            return_tensors="pt",
-        )
-        labels = tgt["input_ids"]
-        labels[labels == tokenizer.pad_token_id] = -100
+        bsz = len(batch)
+        max_in = max(len(b["input_ids"]) for b in batch)
+        max_t = max(len(b["tgt_ids"]) for b in batch)
+
+        input_ids = torch.full((bsz, max_in), pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((bsz, max_in), dtype=torch.long)
+        labels = torch.full((bsz, max_t), -100, dtype=torch.long)
+
+        for i, b in enumerate(batch):
+            inp = b["input_ids"]
+            n_in = len(inp)
+            input_ids[i, :n_in] = torch.tensor(inp, dtype=torch.long)
+            attention_mask[i, :n_in] = 1
+            tgt = b["tgt_ids"]
+            labels[i, : len(tgt)] = torch.tensor(tgt, dtype=torch.long)
+
         return {
             "user_id": [b["user_id"] for b in batch],
-            "input_ids": enc["input_ids"],
-            "attention_mask": enc["attention_mask"],
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
             "labels": labels,
         }
 
@@ -91,6 +127,7 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
 
     tokenizer = AutoTokenizer.from_pretrained(cfg.seq_backbone)
     model = T5ForConditionalGeneration.from_pretrained(cfg.seq_backbone).to(device)
+    dp_model = wrap_multi_gpu(model, device)
 
     train_samples = build_seq_samples(
         dataset,
@@ -101,44 +138,56 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
     test_samples = build_seq_samples(dataset, split="test", max_seq_len=cfg.max_seq_len)
 
     collate_fn = _make_p5_collate(tokenizer)
+    train_bs, eval_bs = effective_seq_batch_sizes(cfg, device)
+    dl_kw = dataloader_kwargs(device)
     train_loader = DataLoader(
-        P5SeqDataset(train_samples, is_train=True),
-        batch_size=cfg.seq_batch_size,
+        P5SeqDataset(train_samples, tokenizer, is_train=True),
+        batch_size=train_bs,
         shuffle=True,
+        drop_last=len(train_samples) >= train_bs,
         collate_fn=collate_fn,
+        **dl_kw,
     )
     test_loader = DataLoader(
-        P5SeqDataset(test_samples, is_train=False),
-        batch_size=cfg.seq_eval_batch_size,
+        P5SeqDataset(test_samples, tokenizer, is_train=False),
+        batch_size=eval_bs,
         shuffle=False,
         collate_fn=collate_fn,
+        **dl_kw,
     )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.seq_lr, weight_decay=1e-2)
-    scaler = torch.cuda.amp.GradScaler(enabled=torch.cuda.is_available())
     epochs = cfg.effective_epochs(cfg.p5_epochs)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.p5_lr, weight_decay=1e-2)
+    sched = make_cosine_warmup_scheduler(opt, total_steps=epochs * max(1, len(train_loader)))
+    scaler, autocast_fn = make_amp_helpers(device)
 
     t0 = time.perf_counter()
-    model.train()
+    dp_model.train()
     for epoch in range(epochs):
         total_loss = 0.0
         for batch in train_loader:
-            opt.zero_grad()
-            with torch.cuda.amp.autocast(enabled=torch.cuda.is_available()):
-                out = model(
-                    input_ids=batch["input_ids"].to(device),
-                    attention_mask=batch["attention_mask"].to(device),
-                    labels=batch["labels"].to(device),
+            opt.zero_grad(set_to_none=True)
+            with autocast_fn():
+                out = dp_model(
+                    input_ids=batch["input_ids"].to(device, non_blocking=True),
+                    attention_mask=batch["attention_mask"].to(device, non_blocking=True),
+                    labels=batch["labels"].to(device, non_blocking=True),
+                    use_cache=False,
+                    return_dict=False,
                 )
-                loss = out.loss
+                loss = out[0].mean()
             scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
+            sched.step()
             total_loss += float(loss.item())
         avg_loss = total_loss / max(1, len(train_loader))
         print(f"[P5] Epoch {epoch + 1}/{epochs} - loss: {avg_loss:.4f}")
     train_sec = time.perf_counter() - t0
 
+    base = unwrap_model(dp_model)
     prefix_fn = None
     if constrained_decode:
         item_seqs = {}
@@ -146,7 +195,7 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
             toks = tokenizer.encode(f"item_{iid}", add_special_tokens=False)
             item_seqs[iid] = toks
         trie = PrefixTrie.from_item_token_seqs(item_seqs, eos_token_id=tokenizer.eos_token_id)
-        start_id = model.config.decoder_start_token_id
+        start_id = base.config.decoder_start_token_id
 
         def prefix_fn(batch_id: int, input_ids: torch.Tensor) -> List[int]:
             gen = input_ids.tolist()
@@ -155,7 +204,7 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
             allowed = trie.allowed_next(gen)
             return allowed if allowed else [tokenizer.eos_token_id]
 
-    model.eval()
+    base.eval()
     predictions: Dict[int, List[int]] = {}
     total_beams = 0
     invalid_beams = 0
@@ -164,15 +213,16 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
     t_inf = time.perf_counter()
     with torch.no_grad():
         for batch in test_loader:
-            out = model.generate(
-                input_ids=batch["input_ids"].to(device),
-                attention_mask=batch["attention_mask"].to(device),
-                max_new_tokens=10,
-                num_beams=cfg.seq_num_beams,
-                num_return_sequences=cfg.seq_num_beams,
-                prefix_allowed_tokens_fn=prefix_fn,
-                early_stopping=True,
-            )
+            with autocast_fn():
+                out = base.generate(
+                    input_ids=batch["input_ids"].to(device, non_blocking=True),
+                    attention_mask=batch["attention_mask"].to(device, non_blocking=True),
+                    max_new_tokens=10,
+                    num_beams=cfg.seq_num_beams,
+                    num_return_sequences=cfg.seq_num_beams,
+                    prefix_allowed_tokens_fn=prefix_fn,
+                    early_stopping=True,
+                )
             decoded = tokenizer.batch_decode(out, skip_special_tokens=True)
             for idx, uid in enumerate(batch["user_id"]):
                 chunk = decoded[idx * cfg.seq_num_beams : (idx + 1) * cfg.seq_num_beams]

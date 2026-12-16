@@ -8,105 +8,66 @@ from torch.utils.data import DataLoader
 from ..config import BenchmarkConfig
 from ..data_loader import build_seq_samples
 from ..evaluator import evaluate_predictions, save_metrics
-from ..rqvae import PrefixTrie
 from .seq_common import (
     SemanticSeqDataset,
     build_semantic_t5,
+    build_trie_mask_tensors,
+    dataloader_kwargs,
+    effective_seq_batch_sizes,
+    make_amp_helpers,
+    make_cosine_warmup_scheduler,
     make_semantic_collate,
     predict_semantic_beams,
+    wrap_multi_gpu,
 )
-
-
-def _precompute_valid_masks(
-    catalog_trie: PrefixTrie,
-    sem_token_ids: List[int],
-) -> Tuple[Dict[int, int], Dict[Tuple[int, ...], List[int]]]:
-    """Map global token IDs into the compact semantic-vocab subspace for fast masking."""
-    global_to_local = {tid: idx for idx, tid in enumerate(sem_token_ids)}
-    prefix_local_valid: Dict[Tuple[int, ...], List[int]] = {}
-
-    def dfs(node: dict, prefix: Tuple[int, ...]) -> None:
-        if not node:
-            return
-        valid_local = [global_to_local[t] for t in node.keys() if t in global_to_local]
-        if valid_local:
-            prefix_local_valid[prefix] = valid_local
-        for tok, child in node.items():
-            if child:
-                dfs(child, prefix + (tok,))
-
-    dfs(catalog_trie.root, ())
-    return global_to_local, prefix_local_valid
 
 
 def masked_softmax_loss_step(
     logits: torch.Tensor,
-    labels: torch.Tensor,
+    target_items: torch.Tensor,
     sem_ids_tensor: torch.Tensor,
-    global_to_local: Dict[int, int],
-    prefix_local_valid: Dict[Tuple[int, ...], List[int]],
+    item_valid_masks: torch.Tensor,
+    item_target_local: torch.Tensor,
+    item_step_active: torch.Tensor,
     taus: List[float],
     code_len: int,
 ) -> Tuple[torch.Tensor, List[float]]:
-    """Compute MSL over valid catalog prefixes only, returning loss and mean valid probs per level."""
-    # Slice logits to the semantic token subspace (every valid catalog token belongs to this set)
+    """Vectorized GPU MSL over valid catalog prefixes only, returning loss and mean probs per level."""
     sem_logits = logits[:, :code_len, :].index_select(dim=-1, index=sem_ids_tensor)
-    bsz, steps, sub_v = sem_logits.shape
+    steps = sem_logits.shape[1]
     device = logits.device
 
-    mask = torch.zeros((bsz, steps, sub_v), dtype=torch.bool, device=device)
-    target_local = torch.zeros((bsz, steps), dtype=torch.long, device=device)
-    valid_step = torch.zeros((bsz, steps), dtype=torch.bool, device=device)
-
-    labels_cpu = labels[:, :code_len].detach().cpu().tolist()
-    for b_idx, seq in enumerate(labels_cpu):
-        prefix: Tuple[int, ...] = ()
-        for t in range(steps):
-            tgt = seq[t]
-            if tgt < 0 or tgt not in global_to_local:
-                break
-            valid_locs = prefix_local_valid.get(prefix)
-            if not valid_locs:
-                break
-            mask[b_idx, t, valid_locs] = True
-            target_local[b_idx, t] = global_to_local[tgt]
-            valid_step[b_idx, t] = True
-            prefix = prefix + (tgt,)
+    mask = item_valid_masks[target_items]
+    target_local = item_target_local[target_items]
+    active = item_step_active[target_items].float()
 
     tau_vec = torch.tensor(taus[:steps], dtype=sem_logits.dtype, device=device).view(1, steps, 1)
-    scaled = sem_logits / tau_vec
-    scaled = scaled.masked_fill(~mask, -1e9)
+    scaled = (sem_logits / tau_vec).masked_fill(~mask, -1e9)
     log_probs = torch.log_softmax(scaled, dim=-1)
 
     gathered = log_probs.gather(dim=-1, index=target_local.unsqueeze(-1)).squeeze(-1)
-    active = valid_step.float()
     loss = -(gathered * active).sum() / active.sum().clamp_min(1.0)
 
-    # Track average target probability per decoding level for Adaptive Temperature Strategy (ATS)
-    level_probs: List[float] = []
     with torch.no_grad():
-        probs = gathered.exp()
-        for t in range(steps):
-            cnt = active[:, t].sum().item()
-            if cnt > 0:
-                level_probs.append(float((probs[:, t] * active[:, t]).sum().item() / cnt))
-            else:
-                level_probs.append(0.0)
+        probs = gathered.exp() * active
+        counts = active.sum(dim=0).clamp_min(1.0)
+        level_probs = (probs.sum(dim=0) / counts).tolist()
     return loss, level_probs
 
 
 def update_ats_temperatures(
     taus: List[float],
     level_probs: List[float],
+    avg_branching: List[float],
     cfg: BenchmarkConfig,
 ) -> List[float]:
-    """Adaptive Temperature Strategy (ATS): steer E[P_tau(y^+ | Z_valid)] toward target eta."""
+    """Adaptive Temperature Strategy (ATS) updated per epoch on non-trivial branching levels."""
     updated: List[float] = []
-    for tau, p_val in zip(taus, level_probs):
-        if p_val <= 0.0:
-            updated.append(tau)
+    for tau, p_val, branch in zip(taus, level_probs, avg_branching):
+        # Keep tau = 1.0 on near-deterministic leaf levels (branching <= 1.2)
+        if p_val <= 0.0 or branch <= 1.2:
+            updated.append(1.0)
             continue
-        # If target prob exceeds eta (risk of vanishing gradient), raise tau; else lower tau
         delta = p_val - cfg.msl_target_prob
         next_tau = tau * math.exp(cfg.msl_ats_lr * delta)
         next_tau = max(cfg.msl_tau_min, min(cfg.msl_tau_max, next_tau))
@@ -126,13 +87,22 @@ def train_and_eval_msl(
         torch.cuda.reset_peak_memory_stats()
 
     model, tokenizer, item_to_token_ids, catalog_trie = build_semantic_t5(cfg, item_to_codes, device)
+    dp_model = wrap_multi_gpu(model, device)
     code_len = len(next(iter(item_to_token_ids.values())))
+    num_items = int(dataset["num_items"])
 
     sem_token_ids = sorted(
         {tid for seq in item_to_token_ids.values() for tid in seq} | {tokenizer.eos_token_id}
     )
     sem_ids_tensor = torch.tensor(sem_token_ids, dtype=torch.long, device=device)
-    global_to_local, prefix_local_valid = _precompute_valid_masks(catalog_trie, sem_token_ids)
+    item_valid_masks, item_target_local, item_step_active, avg_branching = build_trie_mask_tensors(
+        trie=catalog_trie,
+        item_to_token_ids=item_to_token_ids,
+        num_items=num_items,
+        sem_token_ids=sem_token_ids,
+        code_len=code_len,
+        device=device,
+    )
 
     train_samples = build_seq_samples(
         dataset,
@@ -143,46 +113,67 @@ def train_and_eval_msl(
     test_samples = build_seq_samples(dataset, split="test", max_seq_len=cfg.max_seq_len)
 
     collate_fn = make_semantic_collate(tokenizer)
+    train_bs, _ = effective_seq_batch_sizes(cfg, device)
     train_loader = DataLoader(
         SemanticSeqDataset(train_samples, item_to_codes, item_to_token_ids, tokenizer),
-        batch_size=cfg.seq_batch_size,
+        batch_size=train_bs,
         shuffle=True,
+        drop_last=len(train_samples) >= train_bs,
         collate_fn=collate_fn,
+        **dataloader_kwargs(device),
     )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.seq_lr, weight_decay=1e-2)
-    scaler = torch.cuda.amp.GradScaler(enabled=torch.cuda.is_available())
     epochs = cfg.effective_epochs(cfg.msl_epochs)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.seq_lr, weight_decay=1e-2)
+    sched = make_cosine_warmup_scheduler(opt, total_steps=epochs * max(1, len(train_loader)))
+    scaler, autocast_fn = make_amp_helpers(device)
     taus = [cfg.msl_init_tau for _ in range(code_len)]
 
     t0 = time.perf_counter()
-    model.train()
+    dp_model.train()
     for epoch in range(epochs):
         total_loss = 0.0
+        prob_accum = [0.0] * code_len
+        n_steps = 0
         for batch in train_loader:
-            opt.zero_grad()
-            input_ids = batch["input_ids"].to(device)
-            attention_mask = batch["attention_mask"].to(device)
-            labels = batch["labels"].to(device)
+            opt.zero_grad(set_to_none=True)
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+            labels = batch["labels"].to(device, non_blocking=True)
+            target_items = batch["target_item"].to(device, non_blocking=True)
 
-            with torch.cuda.amp.autocast(enabled=torch.cuda.is_available()):
-                out = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-                loss, level_probs = masked_softmax_loss_step(
-                    logits=out.logits.float(),
+            with autocast_fn():
+                out = dp_model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
                     labels=labels,
+                    use_cache=False,
+                    return_dict=False,
+                )
+                loss, level_probs = masked_softmax_loss_step(
+                    logits=out[1].float(),
+                    target_items=target_items,
                     sem_ids_tensor=sem_ids_tensor,
-                    global_to_local=global_to_local,
-                    prefix_local_valid=prefix_local_valid,
+                    item_valid_masks=item_valid_masks,
+                    item_target_local=item_target_local,
+                    item_step_active=item_step_active,
                     taus=taus,
                     code_len=code_len,
                 )
             scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
-            taus = update_ats_temperatures(taus, level_probs, cfg)
+            sched.step()
             total_loss += float(loss.item())
+            for t_i, p_val in enumerate(level_probs):
+                prob_accum[t_i] += p_val
+            n_steps += 1
 
-        avg_loss = total_loss / max(1, len(train_loader))
+        mean_probs = [p / max(1, n_steps) for p in prob_accum]
+        taus = update_ats_temperatures(taus, mean_probs, avg_branching, cfg)
+        avg_loss = total_loss / max(1, n_steps)
         tau_str = ", ".join(f"{t:.2f}" for t in taus)
         print(f"[MSL] Epoch {epoch + 1}/{epochs} - loss: {avg_loss:.4f} - ATS taus: [{tau_str}]")
     train_sec = time.perf_counter() - t0
