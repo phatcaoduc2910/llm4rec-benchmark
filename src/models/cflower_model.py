@@ -1,3 +1,4 @@
+import gc
 import time
 from typing import Dict, List, Tuple
 
@@ -17,6 +18,7 @@ from .seq_common import (
     build_trie_mask_tensors,
     dataloader_kwargs,
     effective_seq_batch_sizes,
+    effective_seq_lr,
     make_amp_helpers,
     make_cosine_warmup_scheduler,
     make_semantic_collate,
@@ -231,7 +233,8 @@ def train_and_eval_cflower(
     )
 
     epochs = cfg.effective_epochs(cfg.cflower_epochs)
-    opt = torch.optim.AdamW(wrapper.parameters(), lr=cfg.seq_lr, weight_decay=1e-2)
+    lr = effective_seq_lr(cfg.seq_lr, train_bs, cfg.seq_batch_size)
+    opt = torch.optim.AdamW(wrapper.parameters(), lr=lr, weight_decay=1e-2)
     sched = make_cosine_warmup_scheduler(opt, total_steps=epochs * max(1, len(train_loader)))
     scaler, autocast_fn = make_amp_helpers(device)
 
@@ -266,20 +269,31 @@ def train_and_eval_cflower(
                     anchor_weight=cfg.cflower_anchor_weight,
                 )
 
-                # Every 4th step, add a DAG-constrained on-policy rollout for flow consistency
-                if step_idx % 4 == 3:
-                    on_labels, on_items = _sample_dag_on_policy_targets(
-                        logits.detach(),
-                        sem_ids_tensor,
-                        global_to_local,
-                        train_dag_trie,
-                        code_len,
-                        tokenizer.eos_token_id,
-                        rng,
-                    )
-                    valid_on = on_items > 0
-                    min_on = max(1, torch.cuda.device_count()) if device.type == "cuda" else 1
-                    if int(valid_on.sum().item()) >= min_on:
+            if not torch.isfinite(loss_off):
+                sched.step()
+                continue
+
+            logits_det = logits.detach() if (step_idx % 4 == 3) else None
+            step_loss_val = float(loss_off.item())
+            scaler.scale(loss_off).backward()
+            del logits, log_flows, loss_off
+
+            # Every 4th step, accumulate gradients from a DAG-constrained on-policy rollout
+            if logits_det is not None:
+                on_labels, on_items = _sample_dag_on_policy_targets(
+                    logits_det,
+                    sem_ids_tensor,
+                    global_to_local,
+                    train_dag_trie,
+                    code_len,
+                    tokenizer.eos_token_id,
+                    rng,
+                )
+                del logits_det
+                valid_on = on_items > 0
+                min_on = max(1, torch.cuda.device_count()) if device.type == "cuda" else 1
+                if int(valid_on.sum().item()) >= min_on:
+                    with autocast_fn():
                         on_logits, on_flows = dp_wrapper(
                             input_ids[valid_on], attention_mask[valid_on], on_labels[valid_on]
                         )
@@ -299,20 +313,18 @@ def train_and_eval_cflower(
                             subtb_lambda=cfg.cflower_subtb_lambda,
                             anchor_weight=0.0,
                         )
-                        loss = loss_off + 0.25 * loss_on
-                    else:
-                        loss = loss_off
-                else:
-                    loss = loss_off
+                    if torch.isfinite(loss_on):
+                        step_loss_val += 0.25 * float(loss_on.item())
+                        scaler.scale(0.25 * loss_on).backward()
+                    del on_logits, on_flows, loss_on
 
-            scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(wrapper.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
             sched.step()
 
-            total_loss += float(loss.item())
+            total_loss += step_loss_val
             total_subtb += s_val
             total_cons += c_val
 
@@ -322,6 +334,8 @@ def train_and_eval_cflower(
             f"(SubTB: {total_subtb / n_b:.4f}, Cons: {total_cons / n_b:.4f})"
         )
     train_sec = time.perf_counter() - t0
+    del opt, sched, train_loader
+    gc.collect()
 
     predictions, infer_sec = predict_semantic_beams(
         model=wrapper.base_model,

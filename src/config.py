@@ -32,7 +32,7 @@ class BenchmarkConfig:
     seq_batch_size: int = 256
     seq_eval_batch_size: int = 128
     seq_num_beams: int = 20
-    seq_lr: float = 1e-3
+    seq_lr: float = 5e-4
     p5_lr: float = 5e-4
     p5_epochs: int = 15
     tiger_epochs: int = 25

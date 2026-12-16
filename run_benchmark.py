@@ -1,4 +1,5 @@
 import argparse
+import gc
 import json
 from pathlib import Path
 import numpy as np
@@ -7,6 +8,17 @@ from src.config import BenchmarkConfig
 from src.data_loader import build_unified_dataset, load_unified_dataset
 from src.rqvae import encode_item_texts, load_semantic_ids, train_rqvae_and_assign_ids
 from src.reporting import build_summary_table, export_latex_table, plot_benchmark_charts
+
+
+def _clear_cuda_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
 
 
 def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_done: bool = True) -> None:
@@ -34,6 +46,7 @@ def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_
             emb = np.load(art_dir / "item_embeddings.npy")
             res = train_and_eval_llmrec(dataset, emb, cfg, use_open_llm=use_open_llm)
             print("LLMRec:", {k: res[k] for k in ("Recall@10", "NDCG@10", "Recall@20", "Coverage@10")})
+            _clear_cuda_cache()
 
     if stage in ("p5", "seq", "all"):
         if skip_done and (out_dir / "metrics_p5.json").exists():
@@ -44,6 +57,7 @@ def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_
             dataset = load_unified_dataset(cfg)
             res = train_and_eval_p5(dataset, cfg)
             print("P5:", {k: res[k] for k in ("Recall@10", "NDCG@10", "Recall@20", "Coverage@10")})
+            _clear_cuda_cache()
 
     if stage in ("tiger", "seq", "all"):
         if skip_done and (out_dir / "metrics_tiger.json").exists():
@@ -55,6 +69,7 @@ def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_
             sem_ids = load_semantic_ids(cfg)
             res = train_and_eval_tiger(dataset, sem_ids, cfg)
             print("TIGER:", {k: res[k] for k in ("Recall@10", "NDCG@10", "Recall@20", "Coverage@10")})
+            _clear_cuda_cache()
 
     if stage in ("msl", "seq", "all"):
         if skip_done and (out_dir / "metrics_msl.json").exists():
@@ -66,6 +81,7 @@ def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_
             sem_ids = load_semantic_ids(cfg)
             res = train_and_eval_msl(dataset, sem_ids, cfg)
             print("MSL:", {k: res[k] for k in ("Recall@10", "NDCG@10", "Recall@20", "Coverage@10")})
+            _clear_cuda_cache()
 
     if stage in ("cflower", "seq", "all"):
         if skip_done and (out_dir / "metrics_cflower.json").exists():
@@ -77,6 +93,7 @@ def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_
             sem_ids = load_semantic_ids(cfg)
             res = train_and_eval_cflower(dataset, sem_ids, cfg)
             print("CFlower:", {k: res[k] for k in ("Recall@10", "NDCG@10", "Recall@20", "Coverage@10")})
+            _clear_cuda_cache()
 
     if stage in ("report", "all"):
         df = build_summary_table(out_dir)

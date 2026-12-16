@@ -126,13 +126,19 @@ def _batched_llm_generate(
     prompts: List[str],
     batch_size: int = 16,
     max_new_tokens: int = 48,
+    label: str = "LLM",
 ) -> List[str]:
     outputs: List[str] = []
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
-    for start in range(0, len(prompts), batch_size):
+    total = len(prompts)
+    total_batches = max(1, (total + batch_size - 1) // batch_size)
+    log_every = max(1, total_batches // 5)
+    t0 = time.perf_counter()
+
+    for b_idx, start in enumerate(range(0, total, batch_size), start=1):
         batch_prompts = prompts[start : start + batch_size]
         enc = tokenizer(
             batch_prompts,
@@ -149,8 +155,11 @@ def _batched_llm_generate(
                 pad_token_id=tokenizer.pad_token_id,
             )
         prompt_len = enc["input_ids"].shape[1]
-        texts = tokenizer.batch_decode(gen[:, prompt_len:], skip_special_tokens=True)
+        texts = tokenizer.batch_decode(gen[:, prompt_len:].cpu(), skip_special_tokens=True)
+        del gen, enc
         outputs.extend(t.strip() for t in texts)
+        if b_idx % log_every == 0 or b_idx == total_batches:
+            print(f"[LLMRec:{label}] {b_idx}/{total_batches} batches ({time.perf_counter() - t0:.1f}s)")
     return outputs
 
 
@@ -214,11 +223,33 @@ def generate_llmrec_augmentations(
         return triples, aug_item_emb, aug_user_emb
 
     from sentence_transformers import SentenceTransformer
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(cfg.llmrec_llm_model)
+    total_gb = (
+        torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    use_bf16_large = bool(
+        torch.cuda.is_available()
+        and total_gb >= 20.0
+        and hasattr(torch.cuda, "is_bf16_supported")
+        and torch.cuda.is_bf16_supported()
+    )
+    if total_gb >= 35.0:
+        aug_bs = max(cfg.llmrec_aug_batch_size, 128)
+    elif total_gb >= 20.0:
+        aug_bs = max(cfg.llmrec_aug_batch_size, 64)
+    else:
+        aug_bs = cfg.llmrec_aug_batch_size
+
     load_kwargs = {"device_map": "auto"}
-    if cfg.llmrec_use_4bit and torch.cuda.is_available():
+    if use_bf16_large:
+        load_kwargs["torch_dtype"] = torch.bfloat16
+    elif cfg.llmrec_use_4bit and torch.cuda.is_available():
+        from transformers import BitsAndBytesConfig
+
         load_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
@@ -249,7 +280,7 @@ def generate_llmrec_augmentations(
         )
 
     edge_resps = _batched_llm_generate(
-        llm, tok, edge_prompts, batch_size=cfg.llmrec_aug_batch_size, max_new_tokens=24
+        llm, tok, edge_prompts, batch_size=aug_bs, max_new_tokens=24, label="edges"
     )
     triples = []
     for u, resp in enumerate(edge_resps):
@@ -258,7 +289,7 @@ def generate_llmrec_augmentations(
             triples.append((u, pos_i, neg_i))
 
     user_profiles = _batched_llm_generate(
-        llm, tok, profile_prompts, batch_size=cfg.llmrec_aug_batch_size, max_new_tokens=48
+        llm, tok, profile_prompts, batch_size=aug_bs, max_new_tokens=48, label="profiles"
     )
 
     # 3) Item attribute enhancement (Eq. 4)
@@ -268,7 +299,7 @@ def generate_llmrec_augmentations(
         for i in range(1, num_items + 1)
     ]
     item_attrs = _batched_llm_generate(
-        llm, tok, item_prompts, batch_size=cfg.llmrec_aug_batch_size, max_new_tokens=48
+        llm, tok, item_prompts, batch_size=aug_bs, max_new_tokens=48, label="items"
     )
 
     del llm

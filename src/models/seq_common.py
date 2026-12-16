@@ -1,33 +1,31 @@
+import gc
 import math
 import os
 import time
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
-from transformers import AutoTokenizer, T5ForConditionalGeneration
+from transformers import AutoTokenizer, LogitsProcessor, LogitsProcessorList, T5ForConditionalGeneration
 
 from ..config import BenchmarkConfig
 from ..rqvae import PrefixTrie, collect_semantic_vocab, semantic_id_to_tokens
 
 
 def make_amp_helpers(device: torch.device):
-    """Return modern autocast context factory and GradScaler; prefers native BF16 on Ampere/Ada GPUs."""
+    """Enable TF32 on CUDA while keeping T5-small activations in FP32 to avoid BF16/FP16 divergence."""
     use_cuda = device.type == "cuda"
     if use_cuda:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-    use_bf16 = bool(use_cuda and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported())
-    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    use_scaler = bool(use_cuda and not use_bf16)
 
     if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
-        scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
-        autocast_fn = lambda: torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda)
+        scaler = torch.amp.GradScaler("cuda", enabled=False)
+        autocast_fn = lambda: torch.amp.autocast("cuda", enabled=False)
     else:
-        scaler = torch.cuda.amp.GradScaler(enabled=use_scaler)
-        autocast_fn = lambda: torch.cuda.amp.autocast(dtype=amp_dtype, enabled=use_cuda)
+        scaler = torch.cuda.amp.GradScaler(enabled=False)
+        autocast_fn = lambda: torch.cuda.amp.autocast(enabled=False)
     return scaler, autocast_fn
 
 
@@ -39,15 +37,24 @@ def dataloader_kwargs(device: torch.device) -> dict:
 
 
 def effective_seq_batch_sizes(cfg: BenchmarkConfig, device: torch.device) -> Tuple[int, int]:
-    """Scale batch sizes safely for 12GB single GPUs (e.g. RTX 4070) vs multi-GPU rigs."""
+    """Scale batch sizes by GPU VRAM (12-16GB vs 24GB vs 40-80GB A100)."""
     train_bs = cfg.seq_batch_size
     eval_bs = cfg.seq_eval_batch_size
     if device.type == "cuda" and torch.cuda.device_count() == 1:
         total_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
-        if total_gb < 15.0:
+        if total_gb < 20.0:
             train_bs = min(train_bs, 128)
+            eval_bs = min(eval_bs, 32)
+        elif total_gb < 30.0:
             eval_bs = min(eval_bs, 64)
     return train_bs, eval_bs
+
+
+def effective_seq_lr(base_lr: float, train_bs: int, ref_bs: int) -> float:
+    """Scale learning rate down linearly when single-GPU VRAM caps batch size below ref_bs."""
+    if ref_bs > 0 and train_bs < ref_bs:
+        return base_lr * (float(train_bs) / float(ref_bs))
+    return base_lr
 
 
 def wrap_multi_gpu(model: nn.Module, device: torch.device) -> nn.Module:
@@ -64,7 +71,7 @@ def unwrap_model(model: nn.Module) -> nn.Module:
 def make_cosine_warmup_scheduler(
     optimizer: torch.optim.Optimizer,
     total_steps: int,
-    warmup_ratio: float = 0.05,
+    warmup_ratio: float = 0.10,
     min_lr_ratio: float = 0.05,
 ) -> torch.optim.lr_scheduler.LambdaLR:
     warmup_steps = max(1, int(total_steps * warmup_ratio))
@@ -175,15 +182,22 @@ class SemanticSeqDataset(Dataset):
         }
 
 
-def make_semantic_collate(tokenizer, max_input_len: int = 128):
-    pad_id = tokenizer.pad_token_id
+class SemanticCollator:
+    def __init__(self, pad_id: int, max_input_len: int = 128, fixed_length: bool = False):
+        self.pad_id = pad_id
+        self.max_input_len = max_input_len
+        self.fixed_length = fixed_length
 
-    def collate(batch: List[dict]) -> dict:
+    def __call__(self, batch: List[dict]) -> dict:
         bsz = len(batch)
-        max_in = min(max_input_len, max(len(b["input_ids"]) for b in batch))
+        if self.fixed_length:
+            max_in = self.max_input_len
+        else:
+            raw_max = min(self.max_input_len, max(len(b["input_ids"]) for b in batch))
+            max_in = min(self.max_input_len, ((raw_max + 31) // 32) * 32)
         max_t = max(len(b["tgt_ids"]) for b in batch)
 
-        input_ids = torch.full((bsz, max_in), pad_id, dtype=torch.long)
+        input_ids = torch.full((bsz, max_in), self.pad_id, dtype=torch.long)
         attention_mask = torch.zeros((bsz, max_in), dtype=torch.long)
         labels = torch.full((bsz, max_t), -100, dtype=torch.long)
 
@@ -203,7 +217,9 @@ def make_semantic_collate(tokenizer, max_input_len: int = 128):
             "labels": labels,
         }
 
-    return collate
+
+def make_semantic_collate(tokenizer, max_input_len: int = 128, fixed_length: bool = False):
+    return SemanticCollator(tokenizer.pad_token_id, max_input_len=max_input_len, fixed_length=fixed_length)
 
 
 def build_trie_mask_tensors(
@@ -266,6 +282,56 @@ def build_trie_mask_tensors(
     )
 
 
+class TrieConstrainedLogitsProcessor(LogitsProcessor):
+    """Batched Trie logits processor using one GPU-to-CPU sync per decode step."""
+
+    def __init__(self, trie: PrefixTrie, start_id: int, eos_id: int, code_len: int):
+        self.start_id = start_id
+        self.eos_id = eos_id
+        self.code_len = code_len
+        self._allowed: Dict[Tuple[int, ...], List[int]] = {}
+
+        def _collect(node: dict, prefix: Tuple[int, ...]) -> None:
+            if not node:
+                return
+            self._allowed[prefix] = list(node.keys())
+            for tok, child in node.items():
+                if child:
+                    _collect(child, prefix + (tok,))
+
+        _collect(trie.root, ())
+        self._root_tensor: Optional[torch.Tensor] = None
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        seq_len = input_ids.shape[1]
+        mask = torch.full_like(scores, float("-inf"))
+        if seq_len == 1 and int(input_ids[0, 0].item()) == self.start_id:
+            if self._root_tensor is None or self._root_tensor.device != scores.device:
+                root_toks = self._allowed.get((), [self.eos_id])
+                self._root_tensor = torch.tensor(root_toks, dtype=torch.long, device=scores.device)
+            mask.index_copy_(1, self._root_tensor, scores.index_select(1, self._root_tensor))
+            return mask
+        if seq_len >= self.code_len + 1:
+            mask[:, self.eos_id] = scores[:, self.eos_id]
+            return mask
+
+        rows = input_ids.cpu().tolist()
+        eos_only = [self.eos_id]
+        row_idx: List[int] = []
+        col_idx: List[int] = []
+        for idx, seq in enumerate(rows):
+            gen = seq[1:] if (seq and seq[0] == self.start_id) else seq
+            allowed = eos_only if len(gen) >= self.code_len else self._allowed.get(tuple(gen), eos_only)
+            row_idx.extend([idx] * len(allowed))
+            col_idx.extend(allowed)
+
+        if row_idx:
+            r_t = torch.tensor(row_idx, dtype=torch.long, device=scores.device)
+            c_t = torch.tensor(col_idx, dtype=torch.long, device=scores.device)
+            mask[r_t, c_t] = scores[r_t, c_t]
+        return mask
+
+
 @torch.no_grad()
 def predict_semantic_beams(
     model: T5ForConditionalGeneration,
@@ -283,15 +349,9 @@ def predict_semantic_beams(
     code_len = len(next(iter(item_to_token_ids.values())))
     start_id = base.config.decoder_start_token_id
     _, autocast_fn = make_amp_helpers(device)
-
-    def prefix_allowed_tokens_fn(batch_id: int, input_ids: torch.Tensor) -> List[int]:
-        generated = input_ids.tolist()
-        if generated and generated[0] == start_id:
-            generated = generated[1:]
-        if len(generated) >= code_len:
-            return [tokenizer.eos_token_id]
-        allowed = catalog_trie.allowed_next(generated)
-        return allowed if allowed else [tokenizer.eos_token_id]
+    trie_processor = LogitsProcessorList(
+        [TrieConstrainedLogitsProcessor(catalog_trie, start_id, tokenizer.eos_token_id, code_len)]
+    )
 
     _, eval_bs = effective_seq_batch_sizes(cfg, device)
     ds = SemanticSeqDataset(eval_samples, item_to_codes, item_to_token_ids, tokenizer)
@@ -299,15 +359,21 @@ def predict_semantic_beams(
         ds,
         batch_size=eval_bs,
         shuffle=False,
-        collate_fn=make_semantic_collate(tokenizer),
+        collate_fn=make_semantic_collate(tokenizer, fixed_length=True),
         **dataloader_kwargs(device),
     )
+
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
     predictions: Dict[int, List[int]] = {}
     t0 = time.perf_counter()
     num_beams = cfg.seq_num_beams
+    total_batches = max(1, len(loader))
+    log_every = max(1, total_batches // 4)
 
-    for batch in loader:
+    for b_idx, batch in enumerate(loader, start=1):
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         attention_mask = batch["attention_mask"].to(device, non_blocking=True)
         with autocast_fn():
@@ -317,11 +383,12 @@ def predict_semantic_beams(
                 max_new_tokens=code_len + 1,
                 num_beams=num_beams,
                 num_return_sequences=num_beams,
-                prefix_allowed_tokens_fn=prefix_allowed_tokens_fn,
+                logits_processor=trie_processor,
                 early_stopping=True,
             )
-        out = out.view(len(batch["user_id"]), num_beams, -1).cpu().tolist()
-        for uid, beams in zip(batch["user_id"], out):
+        beams_cpu = out.view(len(batch["user_id"]), num_beams, -1).cpu().tolist()
+        del out, input_ids, attention_mask
+        for uid, beams in zip(batch["user_id"], beams_cpu):
             ranked: List[int] = []
             for seq in beams:
                 toks = [t for t in seq if t not in (start_id, tokenizer.pad_token_id, tokenizer.eos_token_id)]
@@ -329,6 +396,9 @@ def predict_semantic_beams(
                 if iid is not None:
                     ranked.append(iid)
             predictions[int(uid)] = ranked
+        if b_idx % log_every == 0 or b_idx == total_batches:
+            elapsed = time.perf_counter() - t0
+            print(f"[Infer] {b_idx}/{total_batches} batches ({elapsed:.1f}s)")
 
     infer_sec = time.perf_counter() - t0
     return predictions, infer_sec

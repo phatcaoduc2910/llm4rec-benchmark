@@ -1,3 +1,4 @@
+import gc
 import time
 from typing import Dict, List
 
@@ -12,6 +13,7 @@ from .seq_common import (
     build_semantic_t5,
     dataloader_kwargs,
     effective_seq_batch_sizes,
+    effective_seq_lr,
     make_amp_helpers,
     make_cosine_warmup_scheduler,
     make_semantic_collate,
@@ -54,7 +56,8 @@ def train_and_eval_tiger(
     )
 
     epochs = cfg.effective_epochs(cfg.tiger_epochs)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.seq_lr, weight_decay=1e-2)
+    lr = effective_seq_lr(cfg.seq_lr, train_bs, cfg.seq_batch_size)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     sched = make_cosine_warmup_scheduler(opt, total_steps=epochs * max(1, len(train_loader)))
     scaler, autocast_fn = make_amp_helpers(device)
 
@@ -73,6 +76,9 @@ def train_and_eval_tiger(
                     return_dict=False,
                 )
                 loss = out[0].mean()
+            if not torch.isfinite(loss):
+                sched.step()
+                continue
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -83,6 +89,8 @@ def train_and_eval_tiger(
         avg_loss = total_loss / max(1, len(train_loader))
         print(f"[TIGER] Epoch {epoch + 1}/{epochs} - loss: {avg_loss:.4f}")
     train_sec = time.perf_counter() - t0
+    del opt, sched, train_loader
+    gc.collect()
 
     predictions, infer_sec = predict_semantic_beams(
         model=model,

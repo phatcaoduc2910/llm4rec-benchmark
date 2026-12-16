@@ -11,26 +11,47 @@ from .config import BenchmarkConfig
 
 
 ML1M_URL = "https://files.grouplens.org/datasets/movielens/ml-1m.zip"
-BEAUTY_REVIEWS_URL = (
-    "https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Beauty_5.json.gz"
-)
-BEAUTY_META_URL = (
-    "https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/meta_Beauty.json.gz"
-)
+BEAUTY_REVIEWS_URLS = [
+    "https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Beauty_5.json.gz",
+    "https://huggingface.co/datasets/cmulgy/beauty/resolve/main/reviews_Beauty_5.json.gz",
+]
+BEAUTY_META_URLS = [
+    "https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/meta_Beauty.json.gz",
+    "https://huggingface.co/datasets/cmulgy/beauty/resolve/main/meta_Beauty.json.gz",
+]
 
 
-def _download_if_missing(url: str, dest: Path) -> Path:
+def _download_if_missing(url: str, dest: Path, timeout: int = 45) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and dest.stat().st_size > 0:
         return dest
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as out:
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
+    tmp_dest = dest.with_suffix(dest.suffix + ".part")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp_dest, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+        tmp_dest.replace(dest)
+    except Exception:
+        if tmp_dest.exists():
+            tmp_dest.unlink()
+        raise
     return dest
+
+
+def _download_with_fallbacks(urls: List[str], dest: Path, timeout: int = 45) -> Path:
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    last_err: Optional[Exception] = None
+    for url in urls:
+        try:
+            return _download_if_missing(url, dest, timeout=timeout)
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Failed to download {dest.name} from all mirrors: {last_err}")
 
 
 def _parse_json_or_literal(line: str) -> Optional[dict]:
@@ -81,10 +102,10 @@ def _load_raw_beauty(raw_dir: Path) -> Tuple[List[Tuple[str, str, int]], Dict[st
     rev_path = raw_dir / "reviews_Beauty_5.json.gz"
     meta_path = raw_dir / "meta_Beauty.json.gz"
     if not rev_path.exists():
-        _download_if_missing(BEAUTY_REVIEWS_URL, rev_path)
+        _download_with_fallbacks(BEAUTY_REVIEWS_URLS, rev_path)
     if not meta_path.exists():
         try:
-            _download_if_missing(BEAUTY_META_URL, meta_path)
+            _download_with_fallbacks(BEAUTY_META_URLS, meta_path)
         except Exception:
             pass
 

@@ -1,3 +1,4 @@
+import gc
 import random
 import re
 import time
@@ -79,20 +80,27 @@ class P5SeqDataset(Dataset):
         }
 
 
-def _make_p5_collate(tokenizer):
-    pad_id = tokenizer.pad_token_id
+class P5Collator:
+    def __init__(self, pad_id: int, max_input_len: int = 128, fixed_length: bool = False):
+        self.pad_id = pad_id
+        self.max_input_len = max_input_len
+        self.fixed_length = fixed_length
 
-    def collate(batch: List[dict]) -> dict:
+    def __call__(self, batch: List[dict]) -> dict:
         bsz = len(batch)
-        max_in = max(len(b["input_ids"]) for b in batch)
+        if self.fixed_length:
+            max_in = self.max_input_len
+        else:
+            raw_max = min(self.max_input_len, max(len(b["input_ids"]) for b in batch))
+            max_in = min(self.max_input_len, ((raw_max + 31) // 32) * 32)
         max_t = max(len(b["tgt_ids"]) for b in batch)
 
-        input_ids = torch.full((bsz, max_in), pad_id, dtype=torch.long)
+        input_ids = torch.full((bsz, max_in), self.pad_id, dtype=torch.long)
         attention_mask = torch.zeros((bsz, max_in), dtype=torch.long)
         labels = torch.full((bsz, max_t), -100, dtype=torch.long)
 
         for i, b in enumerate(batch):
-            inp = b["input_ids"]
+            inp = b["input_ids"][:max_in]
             n_in = len(inp)
             input_ids[i, :n_in] = torch.tensor(inp, dtype=torch.long)
             attention_mask[i, :n_in] = 1
@@ -106,7 +114,9 @@ def _make_p5_collate(tokenizer):
             "labels": labels,
         }
 
-    return collate
+
+def _make_p5_collate(tokenizer, max_input_len: int = 128, fixed_length: bool = False):
+    return P5Collator(tokenizer.pad_token_id, max_input_len=max_input_len, fixed_length=fixed_length)
 
 
 def _parse_p5_item(text: str) -> int:
@@ -137,7 +147,8 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
     )
     test_samples = build_seq_samples(dataset, split="test", max_seq_len=cfg.max_seq_len)
 
-    collate_fn = _make_p5_collate(tokenizer)
+    train_collate_fn = _make_p5_collate(tokenizer, fixed_length=False)
+    eval_collate_fn = _make_p5_collate(tokenizer, fixed_length=True)
     train_bs, eval_bs = effective_seq_batch_sizes(cfg, device)
     dl_kw = dataloader_kwargs(device)
     train_loader = DataLoader(
@@ -145,14 +156,14 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
         batch_size=train_bs,
         shuffle=True,
         drop_last=len(train_samples) >= train_bs,
-        collate_fn=collate_fn,
+        collate_fn=train_collate_fn,
         **dl_kw,
     )
     test_loader = DataLoader(
         P5SeqDataset(test_samples, tokenizer, is_train=False),
         batch_size=eval_bs,
         shuffle=False,
-        collate_fn=collate_fn,
+        collate_fn=eval_collate_fn,
         **dl_kw,
     )
 
@@ -176,6 +187,9 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
                     return_dict=False,
                 )
                 loss = out[0].mean()
+            if not torch.isfinite(loss):
+                sched.step()
+                continue
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -186,6 +200,8 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
         avg_loss = total_loss / max(1, len(train_loader))
         print(f"[P5] Epoch {epoch + 1}/{epochs} - loss: {avg_loss:.4f}")
     train_sec = time.perf_counter() - t0
+    del opt, sched, train_loader
+    gc.collect()
 
     base = unwrap_model(dp_model)
     prefix_fn = None
@@ -205,25 +221,32 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
             return allowed if allowed else [tokenizer.eos_token_id]
 
     base.eval()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     predictions: Dict[int, List[int]] = {}
     total_beams = 0
     invalid_beams = 0
     num_items = int(dataset["num_items"])
 
     t_inf = time.perf_counter()
+    total_batches = max(1, len(test_loader))
+    log_every = max(1, total_batches // 4)
     with torch.no_grad():
-        for batch in test_loader:
+        for b_idx, batch in enumerate(test_loader, start=1):
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(device, non_blocking=True)
             with autocast_fn():
                 out = base.generate(
-                    input_ids=batch["input_ids"].to(device, non_blocking=True),
-                    attention_mask=batch["attention_mask"].to(device, non_blocking=True),
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
                     max_new_tokens=10,
                     num_beams=cfg.seq_num_beams,
                     num_return_sequences=cfg.seq_num_beams,
                     prefix_allowed_tokens_fn=prefix_fn,
                     early_stopping=True,
                 )
-            decoded = tokenizer.batch_decode(out, skip_special_tokens=True)
+            decoded = tokenizer.batch_decode(out.cpu(), skip_special_tokens=True)
+            del out, input_ids, attention_mask
             for idx, uid in enumerate(batch["user_id"]):
                 chunk = decoded[idx * cfg.seq_num_beams : (idx + 1) * cfg.seq_num_beams]
                 ranked: List[int] = []
@@ -235,6 +258,9 @@ def train_and_eval_p5(dataset: dict, cfg: BenchmarkConfig, constrained_decode: b
                     else:
                         invalid_beams += 1
                 predictions[int(uid)] = ranked
+            if b_idx % log_every == 0 or b_idx == total_batches:
+                elapsed = time.perf_counter() - t_inf
+                print(f"[P5 Infer] {b_idx}/{total_batches} batches ({elapsed:.1f}s)")
     infer_sec = time.perf_counter() - t_inf
 
     peak_mb = torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0
