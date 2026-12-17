@@ -27,7 +27,7 @@ class BenchmarkConfig:
     rqvae_lr: float = 1e-3
     rqvae_beta: float = 0.25
 
-    # Shared sequential backbone (T5-small fits cleanly on 16GB T4 with FP16)
+    # P5 text-to-text backbone (requires pretrained English T5 for natural-language prompts)
     seq_backbone: str = "t5-small"
     seq_batch_size: int = 256
     seq_eval_batch_size: int = 128
@@ -35,22 +35,38 @@ class BenchmarkConfig:
     seq_lr: float = 5e-4
     p5_lr: float = 5e-4
     p5_epochs: int = 15
-    tiger_epochs: int = 25
-    msl_epochs: int = 25
-    cflower_epochs: int = 25
+
+    # Compact T5 backbone shared by Semantic-ID models (TIGER / MSL / CFlower, per TIGER Sec. 4.1)
+    sem_d_model: int = 256
+    sem_d_kv: int = 64
+    sem_d_ff: int = 1024
+    sem_num_layers: int = 4
+    sem_num_heads: int = 6
+    sem_dropout: float = 0.1
+    sem_num_user_bins: int = 2000
+    sem_batch_size: int = 256
+    sem_eval_batch_size: int = 128
+    sem_lr: float = 1e-3
+    sem_val_every: int = 5
+    sem_patience: int = 4
+    tiger_epochs: int = 100
+    msl_epochs: int = 100
+    cflower_epochs: int = 100
 
     # MSL hyperparameters (Masked Softmax Loss + Adaptive Temperature Strategy)
     msl_init_tau: float = 1.0
-    msl_target_prob: float = 0.35
-    msl_tau_min: float = 0.7
-    msl_tau_max: float = 1.5
-    msl_ats_lr: float = 0.08
+    msl_target_prob: float = 0.30
+    msl_tau_min: float = 0.8
+    msl_tau_max: float = 1.3
+    msl_ats_lr: float = 0.05
 
     # CFlower hyperparameters (Conservative Offline GFlowNet)
-    cflower_alpha_cons: float = 0.5
-    cflower_pop_gamma: float = 0.3
+    cflower_alpha_cons: float = 0.25
+    cflower_pop_gamma: float = 0.25
     cflower_subtb_lambda: float = 0.9
-    cflower_anchor_weight: float = 0.2
+    cflower_anchor_weight: float = 1.0
+    cflower_pos_reward: float = 4.0
+    cflower_neg_reward: float = -2.0
 
     # LLMRec hyperparameters (Open LLM augmentation + LightGCN + Pruning + MAE)
     llmrec_llm_model: str = "Qwen/Qwen2.5-3B-Instruct"

@@ -6,15 +6,16 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
-from transformers import AutoTokenizer, LogitsProcessor, LogitsProcessorList, T5ForConditionalGeneration
+from transformers import LogitsProcessor, LogitsProcessorList, T5Config, T5ForConditionalGeneration
 
 from ..config import BenchmarkConfig
 from ..rqvae import PrefixTrie, collect_semantic_vocab, semantic_id_to_tokens
 
 
 def make_amp_helpers(device: torch.device):
-    """Enable TF32 on CUDA while keeping T5-small activations in FP32 to avoid BF16/FP16 divergence."""
+    """Enable TF32 on CUDA while keeping T5 activations in FP32 to avoid FP16/BF16 divergence."""
     use_cuda = device.type == "cuda"
     if use_cuda:
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -37,7 +38,7 @@ def dataloader_kwargs(device: torch.device) -> dict:
 
 
 def effective_seq_batch_sizes(cfg: BenchmarkConfig, device: torch.device) -> Tuple[int, int]:
-    """Scale batch sizes by GPU VRAM (12-16GB vs 24GB vs 40-80GB A100)."""
+    """Scale batch sizes by GPU VRAM for pretrained T5-small (P5)."""
     train_bs = cfg.seq_batch_size
     eval_bs = cfg.seq_eval_batch_size
     if device.type == "cuda" and torch.cuda.device_count() == 1:
@@ -46,6 +47,17 @@ def effective_seq_batch_sizes(cfg: BenchmarkConfig, device: torch.device) -> Tup
             train_bs = min(train_bs, 128)
             eval_bs = min(eval_bs, 32)
         elif total_gb < 30.0:
+            eval_bs = min(eval_bs, 64)
+    return train_bs, eval_bs
+
+
+def effective_sem_batch_sizes(cfg: BenchmarkConfig, device: torch.device) -> Tuple[int, int]:
+    """Batch sizes for Compact T5 (~9.6M params, ~2.8k vocab), fits easily even on 12GB GPUs."""
+    train_bs = cfg.sem_batch_size
+    eval_bs = cfg.sem_eval_batch_size
+    if device.type == "cuda" and torch.cuda.device_count() == 1:
+        total_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+        if total_gb < 15.0:
             eval_bs = min(eval_bs, 64)
     return train_bs, eval_bs
 
@@ -71,7 +83,7 @@ def unwrap_model(model: nn.Module) -> nn.Module:
 def make_cosine_warmup_scheduler(
     optimizer: torch.optim.Optimizer,
     total_steps: int,
-    warmup_ratio: float = 0.10,
+    warmup_ratio: float = 0.05,
     min_lr_ratio: float = 0.05,
 ) -> torch.optim.lr_scheduler.LambdaLR:
     warmup_steps = max(1, int(total_steps * warmup_ratio))
@@ -85,6 +97,36 @@ def make_cosine_warmup_scheduler(
         return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+class SemanticTokenizer:
+    """Compact vocabulary for TIGER/MSL/CFlower: <pad>, <eos>, Semantic IDs, and hashed user IDs."""
+
+    def __init__(self, sem_vocab: Sequence[str], num_user_bins: int = 2000) -> None:
+        self.pad_token_id = 0
+        self.eos_token_id = 1
+        self.num_user_bins = max(1, int(num_user_bins))
+
+        self.token_to_id: Dict[str, int] = {"<pad>": 0, "<eos>": 1}
+        idx = 2
+        for tok in sem_vocab:
+            self.token_to_id[tok] = idx
+            idx += 1
+        self.sem_token_start = 2
+        self.sem_token_end = idx
+        self.user_token_offset = idx
+        raw_vocab = idx + self.num_user_bins
+        # Pad vocab size to a multiple of 64 for clean Tensor Core GEMM alignment
+        self.vocab_size = ((raw_vocab + 63) // 64) * 64
+
+    def __len__(self) -> int:
+        return self.vocab_size
+
+    def convert_tokens_to_ids(self, tokens: Sequence[str]) -> List[int]:
+        return [self.token_to_id[t] for t in tokens]
+
+    def user_token_id(self, user_id: int) -> int:
+        return self.user_token_offset + (int(user_id) % self.num_user_bins)
 
 
 def format_semantic_history(
@@ -105,13 +147,31 @@ def build_semantic_t5(
     item_to_codes: Dict[int, List[int]],
     device: torch.device,
 ):
-    tokenizer = AutoTokenizer.from_pretrained(cfg.seq_backbone)
+    """Build paper-faithful Compact T5 from scratch with a clean Semantic-ID + hashed-user vocab."""
     sem_vocab = collect_semantic_vocab(item_to_codes)
-    tokenizer.add_tokens(sem_vocab)
+    tokenizer = SemanticTokenizer(sem_vocab, num_user_bins=cfg.sem_num_user_bins)
 
-    model = T5ForConditionalGeneration.from_pretrained(cfg.seq_backbone)
-    model.resize_token_embeddings(len(tokenizer))
-    model.to(device)
+    t5_cfg = T5Config(
+        vocab_size=tokenizer.vocab_size,
+        d_model=cfg.sem_d_model,
+        d_kv=cfg.sem_d_kv,
+        d_ff=cfg.sem_d_ff,
+        num_layers=cfg.sem_num_layers,
+        num_decoder_layers=cfg.sem_num_layers,
+        num_heads=cfg.sem_num_heads,
+        dropout_rate=cfg.sem_dropout,
+        pad_token_id=tokenizer.pad_token_id,
+        eos_token_id=tokenizer.eos_token_id,
+        decoder_start_token_id=tokenizer.pad_token_id,
+        tie_word_embeddings=True,
+    )
+    model = T5ForConditionalGeneration(t5_cfg).to(device)
+    n_params = sum(p.numel() for p in model.parameters()) / 1e6
+    print(
+        f"[CompactT5] layers={cfg.sem_num_layers}+{cfg.sem_num_layers}, "
+        f"d_model={cfg.sem_d_model}, d_ff={cfg.sem_d_ff}, vocab={tokenizer.vocab_size}, "
+        f"params={n_params:.2f}M"
+    )
 
     item_to_token_ids: Dict[int, List[int]] = {}
     for iid, codes in item_to_codes.items():
@@ -126,44 +186,34 @@ def build_semantic_t5(
 
 
 class SemanticSeqDataset(Dataset):
-    """Pre-tokenizes semantic histories once so epochs spend zero CPU time re-tokenizing."""
+    """Packs [user_hash_token, item1_codes..., itemK_codes..., eos] per TIGER Sec. 3.2."""
 
     def __init__(
         self,
         samples: Sequence[Tuple[int, List[int], int]],
         item_to_codes: Dict[int, List[int]],
         item_to_token_ids: Dict[int, List[int]],
-        tokenizer,
-        max_input_len: int = 128,
+        tokenizer: SemanticTokenizer,
+        max_input_len: int = 84,
     ):
         self.user_ids: List[int] = []
         self.target_items: List[int] = []
         self.tgt_ids: List[List[int]] = []
         self.input_ids: List[List[int]] = []
 
-        # Direct token-ID assembly avoids running SentencePiece on every item token
-        prefix_toks = tokenizer.encode("User", add_special_tokens=False)
-        hist_toks = tokenizer.encode("history:", add_special_tokens=False)
-        sep_toks = tokenizer.encode(";", add_special_tokens=False)
         eos_id = tokenizer.eos_token_id
-
-        uid_cache: Dict[int, List[int]] = {}
         for uid, hist, target in samples:
-            u_toks = uid_cache.get(uid)
-            if u_toks is None:
-                u_toks = tokenizer.encode(str(uid), add_special_tokens=False)
-                uid_cache[uid] = u_toks
-            seq_ids: List[int] = prefix_toks + u_toks + hist_toks
-            for idx, item in enumerate(hist):
+            u_tok = tokenizer.user_token_id(uid)
+            hist_toks: List[int] = []
+            for item in hist:
                 toks = item_to_token_ids.get(item)
-                if toks is None:
-                    continue
-                if idx > 0:
-                    seq_ids.extend(sep_toks)
-                seq_ids.extend(toks)
-            if len(seq_ids) > max_input_len - 1:
-                seq_ids = seq_ids[-(max_input_len - 1) :]
-            seq_ids.append(eos_id)
+                if toks is not None:
+                    hist_toks.extend(toks)
+            # Keep the most recent item tokens if sequence exceeds max_input_len - 2
+            budget = max_input_len - 2
+            if len(hist_toks) > budget:
+                hist_toks = hist_toks[-budget:]
+            seq_ids = [u_tok] + hist_toks + [eos_id]
 
             self.user_ids.append(uid)
             self.target_items.append(target)
@@ -183,7 +233,7 @@ class SemanticSeqDataset(Dataset):
 
 
 class SemanticCollator:
-    def __init__(self, pad_id: int, max_input_len: int = 128, fixed_length: bool = False):
+    def __init__(self, pad_id: int, max_input_len: int = 84, fixed_length: bool = False):
         self.pad_id = pad_id
         self.max_input_len = max_input_len
         self.fixed_length = fixed_length
@@ -194,7 +244,7 @@ class SemanticCollator:
             max_in = self.max_input_len
         else:
             raw_max = min(self.max_input_len, max(len(b["input_ids"]) for b in batch))
-            max_in = min(self.max_input_len, ((raw_max + 31) // 32) * 32)
+            max_in = min(self.max_input_len, ((raw_max + 15) // 16) * 16)
         max_t = max(len(b["tgt_ids"]) for b in batch)
 
         input_ids = torch.full((bsz, max_in), self.pad_id, dtype=torch.long)
@@ -218,8 +268,48 @@ class SemanticCollator:
         }
 
 
-def make_semantic_collate(tokenizer, max_input_len: int = 128, fixed_length: bool = False):
+def make_semantic_collate(tokenizer, max_input_len: int = 84, fixed_length: bool = False):
     return SemanticCollator(tokenizer.pad_token_id, max_input_len=max_input_len, fixed_length=fixed_length)
+
+
+@torch.no_grad()
+def eval_semantic_val_loss(
+    model: nn.Module,
+    val_loader: DataLoader,
+    device: torch.device,
+    code_len: int,
+) -> float:
+    """Fast validation NLL over the semantic code positions for early stopping (zero test leakage)."""
+    base = unwrap_model(model)
+    was_training = base.training
+    base.eval()
+    total_nll = 0.0
+    total_toks = 0
+    for batch in val_loader:
+        input_ids = batch["input_ids"].to(device, non_blocking=True)
+        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
+        out = base(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            labels=labels,
+            use_cache=False,
+            return_dict=False,
+        )
+        logits = out[1][:, :code_len, :].float()
+        targets = labels[:, :code_len]
+        loss = F.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]),
+            targets.reshape(-1),
+            ignore_index=-100,
+            reduction="sum",
+        )
+        n_valid = int((targets != -100).sum().item())
+        total_nll += float(loss.item())
+        total_toks += n_valid
+    if was_training:
+        base.train()
+    return total_nll / max(1, total_toks)
 
 
 def build_trie_mask_tensors(
@@ -234,7 +324,6 @@ def build_trie_mask_tensors(
     global_to_local = {tid: idx for idx, tid in enumerate(sem_token_ids)}
     sub_v = len(sem_token_ids)
 
-    # Precompute allowed local indices per prefix once on CPU
     prefix_local_valid: Dict[Tuple[int, ...], List[int]] = {}
 
     def dfs(node: dict, prefix: Tuple[int, ...]) -> None:
@@ -353,7 +442,7 @@ def predict_semantic_beams(
         [TrieConstrainedLogitsProcessor(catalog_trie, start_id, tokenizer.eos_token_id, code_len)]
     )
 
-    _, eval_bs = effective_seq_batch_sizes(cfg, device)
+    _, eval_bs = effective_sem_batch_sizes(cfg, device)
     ds = SemanticSeqDataset(eval_samples, item_to_codes, item_to_token_ids, tokenizer)
     loader = DataLoader(
         ds,

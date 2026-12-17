@@ -17,8 +17,9 @@ from .seq_common import (
     build_semantic_t5,
     build_trie_mask_tensors,
     dataloader_kwargs,
-    effective_seq_batch_sizes,
+    effective_sem_batch_sizes,
     effective_seq_lr,
+    eval_semantic_val_loss,
     make_amp_helpers,
     make_cosine_warmup_scheduler,
     make_semantic_collate,
@@ -28,7 +29,7 @@ from .seq_common import (
 
 
 class CFlowerWrapper(nn.Module):
-    """Wraps a T5 policy backbone with a learned state log-flow head log F_theta(s_t)."""
+    """Wraps Compact T5 policy backbone with a learned state log-flow head log F_theta(s_t)."""
 
     def __init__(self, base_model):
         super().__init__()
@@ -65,12 +66,17 @@ def _build_train_dag_trie(
     return PrefixTrie.from_item_token_seqs(obs_map, eos_token_id=eos_token_id)
 
 
-def _compute_log_rewards(item_pop: List[int], num_items: int, gamma: float) -> torch.Tensor:
-    """Popularity-debiased terminal log-reward log R(y) = -gamma * log(pop(y) + 1) centered."""
+def _compute_log_rewards(
+    item_pop: List[int],
+    num_items: int,
+    gamma: float,
+    pos_reward: float,
+) -> torch.Tensor:
+    """Popularity-debiased positive terminal log-reward: pos_reward - gamma * centered_log_pop."""
     pops = torch.tensor(item_pop[: num_items + 1], dtype=torch.float32)
     raw = -gamma * torch.log(pops + 1.0)
     mean_val = raw[1:].mean()
-    raw[1:] = raw[1:] - mean_val
+    raw[1:] = pos_reward + (raw[1:] - mean_val)
     raw[0] = 0.0
     return raw
 
@@ -83,6 +89,7 @@ def conservative_subtb_loss(
     log_rewards: torch.Tensor,
     sem_ids_tensor: torch.Tensor,
     dag_valid_masks: torch.Tensor,
+    dag_target_local: torch.Tensor,
     dag_step_active: torch.Tensor,
     code_len: int,
     alpha_cons: float,
@@ -95,9 +102,19 @@ def conservative_subtb_loss(
     bsz, steps, _ = logits_f.shape
     device = logits.device
 
+    # Full forward policy log-probabilities for conservative out-of-DAG leakage penalty
     log_pf_all = F.log_softmax(logits_f, dim=-1)
-    tgt_ids = labels[:, :code_len].clamp_min(0)
-    step_log_pf = log_pf_all.gather(dim=-1, index=tgt_ids.unsqueeze(-1)).squeeze(-1)
+    log_pf_sem = log_pf_all.index_select(dim=-1, index=sem_ids_tensor)
+    sup_mask = dag_valid_masks[target_items]
+    active = dag_step_active[target_items].float()
+    log_sup_mass = torch.logsumexp(log_pf_sem.masked_fill(~sup_mask, -1e9), dim=-1)
+    cons_loss = (-log_sup_mass * active).sum() / active.sum().clamp_min(1.0)
+
+    # DAG-supported forward log-probabilities for SubTB flow matching & supervised anchor
+    sem_logits = logits_f.index_select(dim=-1, index=sem_ids_tensor)
+    masked_log_pf = F.log_softmax(sem_logits.masked_fill(~sup_mask, -1e9), dim=-1)
+    tgt_local = dag_target_local[target_items]
+    step_log_pf = masked_log_pf.gather(dim=-1, index=tgt_local.unsqueeze(-1)).squeeze(-1) * active
 
     full_flows = torch.cat([flows_f, log_rewards.unsqueeze(-1)], dim=-1)
 
@@ -113,14 +130,7 @@ def conservative_subtb_loss(
             subtb_den += w
     subtb_loss = subtb_num / max(1e-6, subtb_den)
 
-    # Vectorized conservative penalty against forward mass leakage outside DAG support
-    log_pf_sem = log_pf_all.index_select(dim=-1, index=sem_ids_tensor)
-    sup_mask = dag_valid_masks[target_items]
-    active = dag_step_active[target_items].float()
-    log_sup_mass = torch.logsumexp(log_pf_sem.masked_fill(~sup_mask, -1e9), dim=-1)
-    cons_loss = (-log_sup_mass * active).sum() / active.sum().clamp_min(1.0)
-
-    anchor_loss = -step_log_pf.mean()
+    anchor_loss = -(step_log_pf * active).sum() / active.sum().clamp_min(1.0)
     total = subtb_loss + alpha_cons * cons_loss + anchor_weight * anchor_loss
     return total, float(subtb_loss.item()), float(cons_loss.item())
 
@@ -180,7 +190,7 @@ def train_and_eval_cflower(
     item_to_codes: Dict[int, List[int]],
     cfg: BenchmarkConfig,
 ) -> dict:
-    """Train and evaluate CFlower (Offline Conservative GFlowNet on dataset-induced DAG)."""
+    """Train and evaluate CFlower (Offline Conservative GFlowNet on Compact T5 + dataset DAG)."""
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -201,6 +211,7 @@ def train_and_eval_cflower(
         max_seq_len=cfg.max_seq_len,
         max_windows_per_user=cfg.max_windows_per_user,
     )
+    val_samples = build_seq_samples(dataset, split="val", max_seq_len=cfg.max_seq_len)
     test_samples = build_seq_samples(dataset, split="test", max_seq_len=cfg.max_seq_len)
 
     train_dag_trie = _build_train_dag_trie(train_samples, item_to_token_ids, tokenizer.eos_token_id)
@@ -209,7 +220,7 @@ def train_and_eval_cflower(
     )
     global_to_local = {tid: idx for idx, tid in enumerate(sem_token_ids)}
     sem_ids_tensor = torch.tensor(sem_token_ids, dtype=torch.long, device=device)
-    dag_valid_masks, _, dag_step_active, _ = build_trie_mask_tensors(
+    dag_valid_masks, dag_target_local, dag_step_active, _ = build_trie_mask_tensors(
         trie=train_dag_trie,
         item_to_token_ids=item_to_token_ids,
         num_items=num_items,
@@ -218,25 +229,39 @@ def train_and_eval_cflower(
         device=device,
     )
     log_reward_table = _compute_log_rewards(
-        dataset["item_pop"], num_items, cfg.cflower_pop_gamma
+        dataset["item_pop"], num_items, cfg.cflower_pop_gamma, cfg.cflower_pos_reward
     ).to(device)
 
     collate_fn = make_semantic_collate(tokenizer)
-    train_bs, _ = effective_seq_batch_sizes(cfg, device)
+    train_bs, _ = effective_sem_batch_sizes(cfg, device)
+    dl_kw = dataloader_kwargs(device)
     train_loader = DataLoader(
         SemanticSeqDataset(train_samples, item_to_codes, item_to_token_ids, tokenizer),
         batch_size=train_bs,
         shuffle=True,
         drop_last=len(train_samples) >= train_bs,
         collate_fn=collate_fn,
-        **dataloader_kwargs(device),
+        **dl_kw,
+    )
+    val_loader = DataLoader(
+        SemanticSeqDataset(val_samples, item_to_codes, item_to_token_ids, tokenizer),
+        batch_size=512,
+        shuffle=False,
+        collate_fn=collate_fn,
+        **dl_kw,
     )
 
     epochs = cfg.effective_epochs(cfg.cflower_epochs)
-    lr = effective_seq_lr(cfg.seq_lr, train_bs, cfg.seq_batch_size)
+    lr = effective_seq_lr(cfg.sem_lr, train_bs, cfg.sem_batch_size)
     opt = torch.optim.AdamW(wrapper.parameters(), lr=lr, weight_decay=1e-2)
     sched = make_cosine_warmup_scheduler(opt, total_steps=epochs * max(1, len(train_loader)))
     scaler, autocast_fn = make_amp_helpers(device)
+
+    best_val = float("inf")
+    best_state = None
+    best_epoch = 0
+    bad_checks = 0
+    val_every = 1 if cfg.smoke_test else max(1, cfg.sem_val_every)
 
     t0 = time.perf_counter()
     dp_wrapper.train()
@@ -262,6 +287,7 @@ def train_and_eval_cflower(
                     log_rewards=log_r,
                     sem_ids_tensor=sem_ids_tensor,
                     dag_valid_masks=dag_valid_masks,
+                    dag_target_local=dag_target_local,
                     dag_step_active=dag_step_active,
                     code_len=code_len,
                     alpha_cons=cfg.cflower_alpha_cons,
@@ -297,8 +323,12 @@ def train_and_eval_cflower(
                         on_logits, on_flows = dp_wrapper(
                             input_ids[valid_on], attention_mask[valid_on], on_labels[valid_on]
                         )
-                        match_bonus = (on_items[valid_on] == target_items[valid_on]).float() * 1.5 - 1.0
-                        on_r = log_reward_table[on_items[valid_on]] + match_bonus
+                        is_match = on_items[valid_on] == target_items[valid_on]
+                        on_r = torch.where(
+                            is_match,
+                            log_reward_table[on_items[valid_on]],
+                            torch.full_like(log_reward_table[on_items[valid_on]], cfg.cflower_neg_reward),
+                        )
                         loss_on, _, _ = conservative_subtb_loss(
                             logits=on_logits,
                             log_flows=on_flows,
@@ -307,6 +337,7 @@ def train_and_eval_cflower(
                             log_rewards=on_r,
                             sem_ids_tensor=sem_ids_tensor,
                             dag_valid_masks=dag_valid_masks,
+                            dag_target_local=dag_target_local,
                             dag_step_active=dag_step_active,
                             code_len=code_len,
                             alpha_cons=cfg.cflower_alpha_cons,
@@ -329,12 +360,36 @@ def train_and_eval_cflower(
             total_cons += c_val
 
         n_b = max(1, len(train_loader))
-        print(
-            f"[CFlower] Epoch {epoch + 1}/{epochs} - loss: {total_loss / n_b:.4f} "
-            f"(SubTB: {total_subtb / n_b:.4f}, Cons: {total_cons / n_b:.4f})"
-        )
+        ep = epoch + 1
+        if ep % val_every == 0 or ep == epochs:
+            val_loss = eval_semantic_val_loss(wrapper.base_model, val_loader, device, code_len)
+            marker = ""
+            if val_loss < best_val - 1e-4:
+                best_val = val_loss
+                best_epoch = ep
+                best_state = {k: v.detach().cpu().clone() for k, v in wrapper.base_model.state_dict().items()}
+                bad_checks = 0
+                marker = " *"
+            else:
+                bad_checks += 1
+            print(
+                f"[CFlower] Epoch {ep}/{epochs} - train: {total_loss / n_b:.4f} "
+                f"(SubTB: {total_subtb / n_b:.4f}, Cons: {total_cons / n_b:.4f}) - val_nll: {val_loss:.4f}{marker}"
+            )
+            if not cfg.smoke_test and bad_checks >= cfg.sem_patience:
+                print(f"[CFlower] Early stopping at epoch {ep} (best epoch {best_epoch}, val_nll={best_val:.4f})")
+                break
+        elif ep == 1 or ep % 10 == 0:
+            print(
+                f"[CFlower] Epoch {ep}/{epochs} - train: {total_loss / n_b:.4f} "
+                f"(SubTB: {total_subtb / n_b:.4f}, Cons: {total_cons / n_b:.4f})"
+            )
+
     train_sec = time.perf_counter() - t0
-    del opt, sched, train_loader
+    if best_state is not None:
+        wrapper.base_model.load_state_dict(best_state)
+        del best_state
+    del opt, sched, train_loader, val_loader
     gc.collect()
 
     predictions, infer_sec = predict_semantic_beams(
@@ -358,8 +413,10 @@ def train_and_eval_cflower(
         infer_time_sec=infer_sec,
         peak_vram_mb=peak_mb,
         extra_meta={
-            "backbone": cfg.seq_backbone,
-            "epochs": epochs,
+            "backbone": f"compact-t5-{cfg.sem_num_layers}x{cfg.sem_d_model}",
+            "epochs_ran": ep,
+            "best_epoch": best_epoch,
+            "best_val_nll": round(best_val, 4),
             "alpha_cons": cfg.cflower_alpha_cons,
             "pop_gamma": cfg.cflower_pop_gamma,
             "subtb_lambda": cfg.cflower_subtb_lambda,

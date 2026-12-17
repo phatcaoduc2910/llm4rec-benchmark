@@ -59,7 +59,7 @@ def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_
             print("P5:", {k: res[k] for k in ("Recall@10", "NDCG@10", "Recall@20", "Coverage@10")})
             _clear_cuda_cache()
 
-    if stage in ("tiger", "seq", "all"):
+    if stage in ("tiger", "semantic", "seq", "all"):
         if skip_done and (out_dir / "metrics_tiger.json").exists():
             print("Skipping TIGER (metrics_tiger.json already exists).")
         else:
@@ -71,7 +71,7 @@ def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_
             print("TIGER:", {k: res[k] for k in ("Recall@10", "NDCG@10", "Recall@20", "Coverage@10")})
             _clear_cuda_cache()
 
-    if stage in ("msl", "seq", "all"):
+    if stage in ("msl", "semantic", "seq", "all"):
         if skip_done and (out_dir / "metrics_msl.json").exists():
             print("Skipping MSL (metrics_msl.json already exists).")
         else:
@@ -83,7 +83,7 @@ def run_stage(stage: str, cfg: BenchmarkConfig, use_open_llm: bool = True, skip_
             print("MSL:", {k: res[k] for k in ("Recall@10", "NDCG@10", "Recall@20", "Coverage@10")})
             _clear_cuda_cache()
 
-    if stage in ("cflower", "seq", "all"):
+    if stage in ("cflower", "semantic", "seq", "all"):
         if skip_done and (out_dir / "metrics_cflower.json").exists():
             print("Skipping CFlower (metrics_cflower.json already exists).")
         else:
@@ -110,7 +110,7 @@ def main() -> None:
     parser.add_argument("--dataset", choices=["beauty", "ml-1m"], default="beauty")
     parser.add_argument(
         "--stage",
-        choices=["prepare", "llmrec", "p5", "tiger", "msl", "cflower", "seq", "report", "all"],
+        choices=["prepare", "llmrec", "p5", "tiger", "msl", "cflower", "semantic", "seq", "report", "all"],
         default="all",
     )
     parser.add_argument("--data-dir", default="data")

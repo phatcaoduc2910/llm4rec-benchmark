@@ -14,12 +14,13 @@ from .seq_common import (
     build_semantic_t5,
     build_trie_mask_tensors,
     dataloader_kwargs,
-    effective_seq_batch_sizes,
+    effective_sem_batch_sizes,
     effective_seq_lr,
     make_amp_helpers,
     make_cosine_warmup_scheduler,
     make_semantic_collate,
     predict_semantic_beams,
+    unwrap_model,
     wrap_multi_gpu,
 )
 
@@ -57,6 +58,49 @@ def masked_softmax_loss_step(
     return loss, level_probs
 
 
+@torch.no_grad()
+def _eval_msl_val_loss(
+    model,
+    val_loader: DataLoader,
+    sem_ids_tensor: torch.Tensor,
+    item_valid_masks: torch.Tensor,
+    item_target_local: torch.Tensor,
+    item_step_active: torch.Tensor,
+    code_len: int,
+    device: torch.device,
+) -> float:
+    """Validation Masked Softmax Loss at tau=1.0 (matches inference temperature)."""
+    base = unwrap_model(model)
+    was_training = base.training
+    base.eval()
+    unit_taus = [1.0] * code_len
+    total = 0.0
+    n_b = 0
+    for batch in val_loader:
+        out = base(
+            input_ids=batch["input_ids"].to(device, non_blocking=True),
+            attention_mask=batch["attention_mask"].to(device, non_blocking=True),
+            labels=batch["labels"].to(device, non_blocking=True),
+            use_cache=False,
+            return_dict=False,
+        )
+        loss, _ = masked_softmax_loss_step(
+            logits=out[1].float(),
+            target_items=batch["target_item"].to(device, non_blocking=True),
+            sem_ids_tensor=sem_ids_tensor,
+            item_valid_masks=item_valid_masks,
+            item_target_local=item_target_local,
+            item_step_active=item_step_active,
+            taus=unit_taus,
+            code_len=code_len,
+        )
+        total += float(loss.item())
+        n_b += 1
+    if was_training:
+        base.train()
+    return total / max(1, n_b)
+
+
 def update_ats_temperatures(
     taus: List[float],
     level_probs: List[float],
@@ -66,7 +110,6 @@ def update_ats_temperatures(
     """Adaptive Temperature Strategy (ATS) updated per epoch on non-trivial branching levels."""
     updated: List[float] = []
     for tau, p_val, branch in zip(taus, level_probs, avg_branching):
-        # Keep tau = 1.0 on near-deterministic leaf levels (branching <= 1.2)
         if p_val <= 0.0 or branch <= 1.2:
             updated.append(1.0)
             continue
@@ -82,7 +125,7 @@ def train_and_eval_msl(
     item_to_codes: Dict[int, List[int]],
     cfg: BenchmarkConfig,
 ) -> dict:
-    """Train and evaluate MSL (Masked Softmax Loss + Adaptive Temperature Strategy)."""
+    """Train and evaluate MSL (Masked Softmax Loss + Adaptive Temperature Strategy on Compact T5)."""
     torch.manual_seed(cfg.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
@@ -112,25 +155,40 @@ def train_and_eval_msl(
         max_seq_len=cfg.max_seq_len,
         max_windows_per_user=cfg.max_windows_per_user,
     )
+    val_samples = build_seq_samples(dataset, split="val", max_seq_len=cfg.max_seq_len)
     test_samples = build_seq_samples(dataset, split="test", max_seq_len=cfg.max_seq_len)
 
     collate_fn = make_semantic_collate(tokenizer)
-    train_bs, _ = effective_seq_batch_sizes(cfg, device)
+    train_bs, _ = effective_sem_batch_sizes(cfg, device)
+    dl_kw = dataloader_kwargs(device)
     train_loader = DataLoader(
         SemanticSeqDataset(train_samples, item_to_codes, item_to_token_ids, tokenizer),
         batch_size=train_bs,
         shuffle=True,
         drop_last=len(train_samples) >= train_bs,
         collate_fn=collate_fn,
-        **dataloader_kwargs(device),
+        **dl_kw,
+    )
+    val_loader = DataLoader(
+        SemanticSeqDataset(val_samples, item_to_codes, item_to_token_ids, tokenizer),
+        batch_size=512,
+        shuffle=False,
+        collate_fn=collate_fn,
+        **dl_kw,
     )
 
     epochs = cfg.effective_epochs(cfg.msl_epochs)
-    lr = effective_seq_lr(cfg.seq_lr, train_bs, cfg.seq_batch_size)
+    lr = effective_seq_lr(cfg.sem_lr, train_bs, cfg.sem_batch_size)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     sched = make_cosine_warmup_scheduler(opt, total_steps=epochs * max(1, len(train_loader)))
     scaler, autocast_fn = make_amp_helpers(device)
     taus = [cfg.msl_init_tau for _ in range(code_len)]
+
+    best_val = float("inf")
+    best_state = None
+    best_epoch = 0
+    bad_checks = 0
+    val_every = 1 if cfg.smoke_test else max(1, cfg.sem_val_every)
 
     t0 = time.perf_counter()
     dp_model.train()
@@ -181,9 +239,32 @@ def train_and_eval_msl(
         taus = update_ats_temperatures(taus, mean_probs, avg_branching, cfg)
         avg_loss = total_loss / max(1, n_steps)
         tau_str = ", ".join(f"{t:.2f}" for t in taus)
-        print(f"[MSL] Epoch {epoch + 1}/{epochs} - loss: {avg_loss:.4f} - ATS taus: [{tau_str}]")
+        ep = epoch + 1
+        if ep % val_every == 0 or ep == epochs:
+            val_loss = _eval_msl_val_loss(
+                model, val_loader, sem_ids_tensor, item_valid_masks, item_target_local, item_step_active, code_len, device
+            )
+            marker = ""
+            if val_loss < best_val - 1e-4:
+                best_val = val_loss
+                best_epoch = ep
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                bad_checks = 0
+                marker = " *"
+            else:
+                bad_checks += 1
+            print(f"[MSL] Epoch {ep}/{epochs} - train: {avg_loss:.4f} - val_msl: {val_loss:.4f} - taus: [{tau_str}]{marker}")
+            if not cfg.smoke_test and bad_checks >= cfg.sem_patience:
+                print(f"[MSL] Early stopping at epoch {ep} (best epoch {best_epoch}, val_msl={best_val:.4f})")
+                break
+        elif ep == 1 or ep % 10 == 0:
+            print(f"[MSL] Epoch {ep}/{epochs} - train: {avg_loss:.4f} - taus: [{tau_str}]")
+
     train_sec = time.perf_counter() - t0
-    del opt, sched, train_loader
+    if best_state is not None:
+        model.load_state_dict(best_state)
+        del best_state
+    del opt, sched, train_loader, val_loader
     gc.collect()
 
     predictions, infer_sec = predict_semantic_beams(
@@ -207,8 +288,10 @@ def train_and_eval_msl(
         infer_time_sec=infer_sec,
         peak_vram_mb=peak_mb,
         extra_meta={
-            "backbone": cfg.seq_backbone,
-            "epochs": epochs,
+            "backbone": f"compact-t5-{cfg.sem_num_layers}x{cfg.sem_d_model}",
+            "epochs_ran": ep,
+            "best_epoch": best_epoch,
+            "best_val_msl": round(best_val, 4),
             "final_ats_taus": [round(t, 4) for t in taus],
             "target_prob_eta": cfg.msl_target_prob,
         },

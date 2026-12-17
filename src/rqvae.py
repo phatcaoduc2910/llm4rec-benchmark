@@ -277,6 +277,9 @@ def train_rqvae_and_assign_ids(
         json.dumps({str(k): v for k, v in item_to_codes.items()}, ensure_ascii=False),
         encoding="utf-8",
     )
+    lvl_unique = [len({v[lvl] for v in item_to_codes.values()}) for lvl in range(cfg.rqvae_levels + 1)]
+    collided = sum(1 for v in item_to_codes.values() if v[-1] > 0)
+    print(f"[RQ-VAE] Unique codes per level: {lvl_unique} | Collisions resolved: {collided}/{len(item_to_codes)}")
     return item_to_codes
 
 
