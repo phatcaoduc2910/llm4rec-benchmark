@@ -61,11 +61,11 @@ class BenchmarkConfig:
     msl_tau_min: float = 1.5
     msl_tau_max: float = 5.0
 
-    # CFlower hyperparameters (Conservative Offline GFlowNet)
+    # CFlower hyperparameters (Conservative Offline GFlowNet, ICML 2026 + Flower SFT-GFN weighting)
+    cflower_gfn_weight: float = 0.08
     cflower_alpha_cons: float = 0.25
-    cflower_pop_gamma: float = 0.25
+    cflower_pop_gamma: float = 0.35
     cflower_subtb_lambda: float = 0.9
-    cflower_anchor_weight: float = 1.0
     cflower_pos_reward: float = 4.0
     cflower_neg_reward: float = -2.0
 

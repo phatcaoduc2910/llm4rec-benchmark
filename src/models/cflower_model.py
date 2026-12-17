@@ -94,9 +94,10 @@ def conservative_subtb_loss(
     code_len: int,
     alpha_cons: float,
     subtb_lambda: float,
-    anchor_weight: float,
+    gfn_weight: float,
+    include_sft: bool = True,
 ) -> Tuple[torch.Tensor, float, float]:
-    """Vectorized Conservative SubTB loss on the dataset-induced prefix DAG."""
+    """SFT-anchored Conservative SubTB objective on the dataset-induced prefix DAG."""
     logits_f = logits[:, :code_len, :].float()
     flows_f = log_flows[:, :code_len].float()
     bsz, steps, _ = logits_f.shape
@@ -110,7 +111,7 @@ def conservative_subtb_loss(
     log_sup_mass = torch.logsumexp(log_pf_sem.masked_fill(~sup_mask, -1e9), dim=-1)
     cons_loss = (-log_sup_mass * active).sum() / active.sum().clamp_min(1.0)
 
-    # DAG-supported forward log-probabilities for SubTB flow matching & supervised anchor
+    # DAG-supported forward log-probabilities for SubTB flow matching
     sem_logits = logits_f.index_select(dim=-1, index=sem_ids_tensor)
     masked_log_pf = F.log_softmax(sem_logits.masked_fill(~sup_mask, -1e9), dim=-1)
     tgt_local = dag_target_local[target_items]
@@ -130,8 +131,17 @@ def conservative_subtb_loss(
             subtb_den += w
     subtb_loss = subtb_num / max(1e-6, subtb_den)
 
-    anchor_loss = -(step_log_pf * active).sum() / active.sum().clamp_min(1.0)
-    total = subtb_loss + alpha_cons * cons_loss + anchor_weight * anchor_loss
+    gfn_term = gfn_weight * (subtb_loss + alpha_cons * cons_loss)
+    if include_sft:
+        # Following Flower (SIGIR 2025) SFT-GFN weighting: keep full-vocab SFT dominant while GFN shapes flow
+        sft_loss = F.cross_entropy(
+            logits.float().reshape(-1, logits.shape[-1]),
+            labels.reshape(-1),
+            ignore_index=-100,
+        )
+        total = sft_loss + gfn_term
+    else:
+        total = gfn_term
     return total, float(subtb_loss.item()), float(cons_loss.item())
 
 
@@ -262,6 +272,8 @@ def train_and_eval_cflower(
     best_epoch = 0
     bad_checks = 0
     val_every = 1 if cfg.smoke_test else max(1, cfg.sem_val_every)
+    # Ramp GFN weight over the first 10 epochs so SFT establishes clean Semantic ID embeddings first
+    gfn_warmup_epochs = 1 if cfg.smoke_test else 10
 
     t0 = time.perf_counter()
     dp_wrapper.train()
@@ -269,6 +281,7 @@ def train_and_eval_cflower(
         total_loss = 0.0
         total_subtb = 0.0
         total_cons = 0.0
+        eff_gfn_w = cfg.cflower_gfn_weight * min(1.0, float(epoch + 1) / float(gfn_warmup_epochs))
         for step_idx, batch in enumerate(train_loader):
             opt.zero_grad(set_to_none=True)
             input_ids = batch["input_ids"].to(device, non_blocking=True)
@@ -292,14 +305,15 @@ def train_and_eval_cflower(
                     code_len=code_len,
                     alpha_cons=cfg.cflower_alpha_cons,
                     subtb_lambda=cfg.cflower_subtb_lambda,
-                    anchor_weight=cfg.cflower_anchor_weight,
+                    gfn_weight=eff_gfn_w,
+                    include_sft=True,
                 )
 
             if not torch.isfinite(loss_off):
                 sched.step()
                 continue
 
-            logits_det = logits.detach() if (step_idx % 4 == 3) else None
+            logits_det = logits.detach() if (step_idx % 4 == 3 and eff_gfn_w > 0.0) else None
             step_loss_val = float(loss_off.item())
             scaler.scale(loss_off).backward()
             del logits, log_flows, loss_off
@@ -342,11 +356,12 @@ def train_and_eval_cflower(
                             code_len=code_len,
                             alpha_cons=cfg.cflower_alpha_cons,
                             subtb_lambda=cfg.cflower_subtb_lambda,
-                            anchor_weight=0.0,
+                            gfn_weight=0.25 * eff_gfn_w,
+                            include_sft=False,
                         )
                     if torch.isfinite(loss_on):
-                        step_loss_val += 0.25 * float(loss_on.item())
-                        scaler.scale(0.25 * loss_on).backward()
+                        step_loss_val += float(loss_on.item())
+                        scaler.scale(loss_on).backward()
                     del on_logits, on_flows, loss_on
 
             scaler.unscale_(opt)
@@ -417,9 +432,11 @@ def train_and_eval_cflower(
             "epochs_ran": ep,
             "best_epoch": best_epoch,
             "best_val_nll": round(best_val, 4),
+            "gfn_weight": cfg.cflower_gfn_weight,
             "alpha_cons": cfg.cflower_alpha_cons,
             "pop_gamma": cfg.cflower_pop_gamma,
             "subtb_lambda": cfg.cflower_subtb_lambda,
+            "customized_cbs": True,
         },
     )
     save_metrics(metrics, cfg.dataset_output_dir())
