@@ -399,9 +399,10 @@ class TrieConstrainedLogitsProcessor(LogitsProcessor):
                 root_toks = self._allowed.get((), [self.eos_id])
                 self._root_tensor = torch.tensor(root_toks, dtype=torch.long, device=scores.device)
             mask.index_copy_(1, self._root_tensor, scores.index_select(1, self._root_tensor))
-            return mask
+            # Renormalize after masking so invalid-token logits never dilute beam scores (MSL Customized CBS)
+            return F.log_softmax(mask, dim=-1)
         if seq_len >= self.code_len + 1:
-            mask[:, self.eos_id] = scores[:, self.eos_id]
+            mask[:, self.eos_id] = 0.0
             return mask
 
         rows = input_ids.cpu().tolist()
@@ -418,7 +419,7 @@ class TrieConstrainedLogitsProcessor(LogitsProcessor):
             r_t = torch.tensor(row_idx, dtype=torch.long, device=scores.device)
             c_t = torch.tensor(col_idx, dtype=torch.long, device=scores.device)
             mask[r_t, c_t] = scores[r_t, c_t]
-        return mask
+        return F.log_softmax(mask, dim=-1)
 
 
 @torch.no_grad()

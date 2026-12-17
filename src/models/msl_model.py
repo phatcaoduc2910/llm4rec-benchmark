@@ -25,6 +25,33 @@ from .seq_common import (
 )
 
 
+def compute_official_ats_tau(
+    sem_logits: torch.Tensor,
+    mask: torch.Tensor,
+    target_local: torch.Tensor,
+    prev_tau: float,
+    first_valid_num: int,
+    cfg: BenchmarkConfig,
+) -> float:
+    """Closed-form ATS temperature from Wang et al. (SIGIR 2025, arXiv:2504.04178)."""
+    with torch.no_grad():
+        step0_logits = sem_logits[:, 0, :]
+        step0_mask = mask[:, 0, :]
+        step0_tgt = target_local[:, 0]
+        pos_logits = step0_logits.gather(dim=-1, index=step0_tgt.unsqueeze(-1)).squeeze(-1)
+        neg_logits = step0_logits[step0_mask]
+        if pos_logits.numel() < 2 or neg_logits.numel() < 2:
+            return prev_tau
+
+        diff_mu = float(pos_logits.mean().item() - neg_logits.mean().item())
+        neg_var = float(neg_logits.var().item())
+        c_val = math.log(max(2.0, first_valid_num * cfg.msl_ats_eta))
+        disc = max(0.0, diff_mu * diff_mu - 2.0 * c_val * neg_var)
+        raw_tau = (diff_mu + math.sqrt(disc)) / max(1e-6, 2.0 * c_val)
+        clamped = max(cfg.msl_tau_min, min(cfg.msl_tau_max, raw_tau))
+        return prev_tau * (1.0 - cfg.msl_ats_alpha) + clamped * cfg.msl_ats_alpha
+
+
 def masked_softmax_loss_step(
     logits: torch.Tensor,
     target_items: torch.Tensor,
@@ -32,30 +59,25 @@ def masked_softmax_loss_step(
     item_valid_masks: torch.Tensor,
     item_target_local: torch.Tensor,
     item_step_active: torch.Tensor,
-    taus: List[float],
+    tau: float,
     code_len: int,
-) -> Tuple[torch.Tensor, List[float]]:
-    """Vectorized GPU MSL over valid catalog prefixes only, returning loss and mean probs per level."""
+    exclude_single_child: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Vectorized GPU MSL masking invalid tokens before log_softmax (SIGIR 2025)."""
     sem_logits = logits[:, :code_len, :].index_select(dim=-1, index=sem_ids_tensor)
-    steps = sem_logits.shape[1]
-    device = logits.device
-
     mask = item_valid_masks[target_items]
     target_local = item_target_local[target_items]
-    active = item_step_active[target_items].float()
+    active = item_step_active[target_items]
+    if exclude_single_child:
+        active = active & (mask.sum(dim=-1) > 1)
+    active_f = active.float()
 
-    tau_vec = torch.tensor(taus[:steps], dtype=sem_logits.dtype, device=device).view(1, steps, 1)
-    scaled = (sem_logits / tau_vec).masked_fill(~mask, -1e9)
+    scaled = (sem_logits / tau).masked_fill(~mask, float("-inf"))
     log_probs = torch.log_softmax(scaled, dim=-1)
-
     gathered = log_probs.gather(dim=-1, index=target_local.unsqueeze(-1)).squeeze(-1)
-    loss = -(gathered * active).sum() / active.sum().clamp_min(1.0)
-
-    with torch.no_grad():
-        probs = gathered.exp() * active
-        counts = active.sum(dim=0).clamp_min(1.0)
-        level_probs = (probs.sum(dim=0) / counts).tolist()
-    return loss, level_probs
+    # Multiply by tau per official MSL (arXiv:2504.04178) to preserve gradient scale when tau > 1
+    loss = tau * (-(gathered * active_f).sum() / active_f.sum().clamp_min(1.0))
+    return loss, sem_logits, mask, target_local
 
 
 @torch.no_grad()
@@ -69,13 +91,12 @@ def _eval_msl_val_loss(
     code_len: int,
     device: torch.device,
 ) -> float:
-    """Validation Masked Softmax Loss at tau=1.0 (matches inference temperature)."""
+    """Validation Masked Softmax NLL at tau=1.0 over all semantic code positions."""
     base = unwrap_model(model)
     was_training = base.training
     base.eval()
-    unit_taus = [1.0] * code_len
-    total = 0.0
-    n_b = 0
+    total_nll = 0.0
+    total_steps = 0.0
     for batch in val_loader:
         out = base(
             input_ids=batch["input_ids"].to(device, non_blocking=True),
@@ -84,40 +105,18 @@ def _eval_msl_val_loss(
             use_cache=False,
             return_dict=False,
         )
-        loss, _ = masked_softmax_loss_step(
-            logits=out[1].float(),
-            target_items=batch["target_item"].to(device, non_blocking=True),
-            sem_ids_tensor=sem_ids_tensor,
-            item_valid_masks=item_valid_masks,
-            item_target_local=item_target_local,
-            item_step_active=item_step_active,
-            taus=unit_taus,
-            code_len=code_len,
-        )
-        total += float(loss.item())
-        n_b += 1
+        sem_logits = out[1][:, :code_len, :].float().index_select(dim=-1, index=sem_ids_tensor)
+        target_items = batch["target_item"].to(device, non_blocking=True)
+        mask = item_valid_masks[target_items]
+        target_local = item_target_local[target_items]
+        active_f = item_step_active[target_items].float()
+        log_probs = torch.log_softmax(sem_logits.masked_fill(~mask, float("-inf")), dim=-1)
+        gathered = log_probs.gather(dim=-1, index=target_local.unsqueeze(-1)).squeeze(-1)
+        total_nll += float((-(gathered * active_f).sum()).item())
+        total_steps += float(active_f.sum().item())
     if was_training:
         base.train()
-    return total / max(1, n_b)
-
-
-def update_ats_temperatures(
-    taus: List[float],
-    level_probs: List[float],
-    avg_branching: List[float],
-    cfg: BenchmarkConfig,
-) -> List[float]:
-    """Adaptive Temperature Strategy (ATS) updated per epoch on non-trivial branching levels."""
-    updated: List[float] = []
-    for tau, p_val, branch in zip(taus, level_probs, avg_branching):
-        if p_val <= 0.0 or branch <= 1.2:
-            updated.append(1.0)
-            continue
-        delta = p_val - cfg.msl_target_prob
-        next_tau = tau * math.exp(cfg.msl_ats_lr * delta)
-        next_tau = max(cfg.msl_tau_min, min(cfg.msl_tau_max, next_tau))
-        updated.append(next_tau)
-    return updated
+    return total_nll / max(1.0, total_steps)
 
 
 def train_and_eval_msl(
@@ -125,7 +124,7 @@ def train_and_eval_msl(
     item_to_codes: Dict[int, List[int]],
     cfg: BenchmarkConfig,
 ) -> dict:
-    """Train and evaluate MSL (Masked Softmax Loss + Adaptive Temperature Strategy on Compact T5)."""
+    """Train and evaluate MSL (Masked Softmax Loss + Customized CBS on Compact T5, SIGIR 2025)."""
     torch.manual_seed(cfg.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
@@ -140,7 +139,7 @@ def train_and_eval_msl(
         {tid for seq in item_to_token_ids.values() for tid in seq} | {tokenizer.eos_token_id}
     )
     sem_ids_tensor = torch.tensor(sem_token_ids, dtype=torch.long, device=device)
-    item_valid_masks, item_target_local, item_step_active, avg_branching = build_trie_mask_tensors(
+    item_valid_masks, item_target_local, item_step_active, _ = build_trie_mask_tensors(
         trie=catalog_trie,
         item_to_token_ids=item_to_token_ids,
         num_items=num_items,
@@ -148,6 +147,7 @@ def train_and_eval_msl(
         code_len=code_len,
         device=device,
     )
+    first_valid_num = len(catalog_trie.allowed_next(()))
 
     train_samples = build_seq_samples(
         dataset,
@@ -182,7 +182,7 @@ def train_and_eval_msl(
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
     sched = make_cosine_warmup_scheduler(opt, total_steps=epochs * max(1, len(train_loader)))
     scaler, autocast_fn = make_amp_helpers(device)
-    taus = [cfg.msl_init_tau for _ in range(code_len)]
+    tau = cfg.msl_tau_min if cfg.msl_use_ats else cfg.msl_init_tau
 
     best_val = float("inf")
     best_state = None
@@ -194,7 +194,6 @@ def train_and_eval_msl(
     dp_model.train()
     for epoch in range(epochs):
         total_loss = 0.0
-        prob_accum = [0.0] * code_len
         n_steps = 0
         for batch in train_loader:
             opt.zero_grad(set_to_none=True)
@@ -211,15 +210,16 @@ def train_and_eval_msl(
                     use_cache=False,
                     return_dict=False,
                 )
-                loss, level_probs = masked_softmax_loss_step(
+                loss, sem_logits, mask, target_local = masked_softmax_loss_step(
                     logits=out[1].float(),
                     target_items=target_items,
                     sem_ids_tensor=sem_ids_tensor,
                     item_valid_masks=item_valid_masks,
                     item_target_local=item_target_local,
                     item_step_active=item_step_active,
-                    taus=taus,
+                    tau=tau,
                     code_len=code_len,
+                    exclude_single_child=True,
                 )
             if not torch.isfinite(loss):
                 sched.step()
@@ -231,14 +231,14 @@ def train_and_eval_msl(
             scaler.update()
             sched.step()
             total_loss += float(loss.item())
-            for t_i, p_val in enumerate(level_probs):
-                prob_accum[t_i] += p_val
             n_steps += 1
 
-        mean_probs = [p / max(1, n_steps) for p in prob_accum]
-        taus = update_ats_temperatures(taus, mean_probs, avg_branching, cfg)
+            if cfg.msl_use_ats and epoch >= 1:
+                tau = compute_official_ats_tau(
+                    sem_logits, mask, target_local, tau, first_valid_num, cfg
+                )
+
         avg_loss = total_loss / max(1, n_steps)
-        tau_str = ", ".join(f"{t:.2f}" for t in taus)
         ep = epoch + 1
         if ep % val_every == 0 or ep == epochs:
             val_loss = _eval_msl_val_loss(
@@ -253,12 +253,12 @@ def train_and_eval_msl(
                 marker = " *"
             else:
                 bad_checks += 1
-            print(f"[MSL] Epoch {ep}/{epochs} - train: {avg_loss:.4f} - val_msl: {val_loss:.4f} - taus: [{tau_str}]{marker}")
+            print(f"[MSL] Epoch {ep}/{epochs} - train: {avg_loss:.4f} - val_msl: {val_loss:.4f} - tau: {tau:.2f}{marker}")
             if not cfg.smoke_test and bad_checks >= cfg.sem_patience:
                 print(f"[MSL] Early stopping at epoch {ep} (best epoch {best_epoch}, val_msl={best_val:.4f})")
                 break
         elif ep == 1 or ep % 10 == 0:
-            print(f"[MSL] Epoch {ep}/{epochs} - train: {avg_loss:.4f} - taus: [{tau_str}]")
+            print(f"[MSL] Epoch {ep}/{epochs} - train: {avg_loss:.4f} - tau: {tau:.2f}")
 
     train_sec = time.perf_counter() - t0
     if best_state is not None:
@@ -292,8 +292,9 @@ def train_and_eval_msl(
             "epochs_ran": ep,
             "best_epoch": best_epoch,
             "best_val_msl": round(best_val, 4),
-            "final_ats_taus": [round(t, 4) for t in taus],
-            "target_prob_eta": cfg.msl_target_prob,
+            "msl_use_ats": cfg.msl_use_ats,
+            "final_tau": round(tau, 4),
+            "customized_cbs": True,
         },
     )
     save_metrics(metrics, cfg.dataset_output_dir())

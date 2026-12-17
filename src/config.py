@@ -53,12 +53,13 @@ class BenchmarkConfig:
     msl_epochs: int = 100
     cflower_epochs: int = 100
 
-    # MSL hyperparameters (Masked Softmax Loss + Adaptive Temperature Strategy)
+    # MSL hyperparameters (Masked Softmax Loss + Customized CBS, SIGIR 2025 arXiv:2504.04178)
+    msl_use_ats: bool = False
     msl_init_tau: float = 1.0
-    msl_target_prob: float = 0.30
-    msl_tau_min: float = 0.8
-    msl_tau_max: float = 1.3
-    msl_ats_lr: float = 0.05
+    msl_ats_eta: float = 0.25
+    msl_ats_alpha: float = 0.1
+    msl_tau_min: float = 1.5
+    msl_tau_max: float = 5.0
 
     # CFlower hyperparameters (Conservative Offline GFlowNet)
     cflower_alpha_cons: float = 0.25
